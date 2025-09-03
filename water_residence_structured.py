@@ -1,0 +1,530 @@
+#!/usr/bin/env python3
+"""
+water_residence_structured.py
+
+Compute residence times of hydration-shell water that ALSO satisfy a structural
+criterion (tetrahedrality) near a protein surface.
+
+Definitions
+-----------
+- Spatial criterion: water O within 'cutoff' nm of any protein atom
+  (you should set cutoff to the 2nd minimum of the protein–water RDF).
+- Structural criterion: tetrahedral order parameter q >= q_thresh
+  (computed from 4 nearest neighbor water oxygens within rcut ~ 0.35 nm).
+
+Outputs
+-------
+- <out_prefix>_lifetimes.csv: list of continuous lifetimes (ps) for all intervals
+- <out_prefix>_summary.txt: human-readable summary
+- <out_prefix>_survival.npy: survival function C(t) as a numpy array
+- <out_prefix>_flags.npz: boolean flags[resid, frame] for debugging/reuse
+
+Notes
+-----
+- Handles triclinic boxes (including rhombic dodecahedra) through MDAnalysis PBC.
+- Intermittent tolerance (in ps) allows brief losses of the state to be ignored.
+"""
+
+import argparse
+import logging
+from typing import Dict, Tuple, List
+
+import numpy as np
+import MDAnalysis as mda
+import math
+import matplotlib.pyplot as plt
+from MDAnalysis.lib.distances import capped_distance
+import water_properties as wp
+
+
+def parse_args():
+    p = argparse.ArgumentParser(
+        description="Residence times of structurally-filtered hydration water near protein"
+    )
+    p.add_argument("--top", required=True, help="Topology (e.g., topol.tpr, .psf, .pdb)")
+    p.add_argument("--traj", required=True, help="Trajectory (e.g., .xtc, .dcd, .trr)")
+    p.add_argument("--cutoff", type=float, required=True,
+                   help="Hydration cutoff in A (use 2nd minimum of protein–water RDF)")
+    p.add_argument("--rcut", type=float, default=3.5,
+                   help="Neighbor cutoff (nm) for tetrahedrality q (default: 3.5 A)")
+    p.add_argument("--q-thresh", type=float, default=0.60,
+                   help="Tetrahedrality threshold q (default: 0.60)")
+    p.add_argument("--sel-water", default="resname SOL and element O",
+                   help="Selection for water oxygens (default: 'resname SOL and element O')")
+    p.add_argument("--sel-protein", default="protein",
+                   help="Selection for protein (default: 'protein')")
+    p.add_argument("--stride", type=int, default=1,
+                   help="Use every Nth frame (default: 1)")
+    p.add_argument("--tmax-lag", type=int, default=200,
+                   help="Max lag (frames) for survival function (default: 200)")
+    p.add_argument("--intermittent-ps", type=float, default=0.0,
+                   help="Allow brief OFF gaps up to this many ps (intermittent RT). Default 0 = continuous")
+    p.add_argument("--out-prefix", default="rt_struct",
+                   help="Output prefix (default: rt_struct)")
+    p.add_argument("--verbose", action="store_true", help="Verbose logging")
+    p.add_argument("--q-mode", choices=["python","wl"], default="wl",
+                help="Use Fortran-backed q (wl) or Python q implementation")
+    p.add_argument("--q-high-A", type=float, default=5.0,
+                help="High cutoff (Å) for nearest-neighbor search in wl.getOrderParamq (default 5.0)")
+    p.add_argument("--q-low-A", type=float, default=0.0,
+                help="Low cutoff (Å) for nearest-neighbor search in wl.getOrderParamq (default 0.0)")
+    return p.parse_args()
+
+
+def setup_logging(verbose: bool):
+    lvl = logging.DEBUG if verbose else logging.INFO
+    logging.basicConfig(level=lvl, format="%(asctime)s | %(levelname)s | %(message)s")
+
+
+def _normalize_neighbors(dists, idxs):
+    """For a SINGLE center: return 1D float distances and 1D int indices."""
+    # object array (ragged) → first element
+    if isinstance(idxs, np.ndarray) and idxs.dtype == object:
+        return np.asarray(dists[0], dtype=float), np.asarray(idxs[0], dtype=int)
+    # 2D arrays → first row
+    if np.ndim(idxs) == 2:
+        return np.asarray(dists[0], dtype=float), np.asarray(idxs[0], dtype=int)
+    # already 1D
+    return np.asarray(dists, dtype=float), np.asarray(idxs, dtype=int)
+
+
+def dims_to_gro3_A(dim6):
+    """
+    MDAnalysis ts.dimensions = [a, b, c, alpha, beta, gamma] in Å / deg
+    → GRO 3-number box (Å) suitable for rhombic/triclinic use:
+       (a, b*sin(gamma), c*zcomp)
+    """
+    a_A, b_A, c_A, alpha_d, beta_d, gamma_d = dim6
+    alpha = np.deg2rad(alpha_d); beta = np.deg2rad(beta_d); gamma = np.deg2rad(gamma_d)
+
+    cos_a, cos_b, cos_g = np.cos(alpha), np.cos(beta), np.cos(gamma)
+    sin_g = np.sin(gamma)
+
+    # v3z factor for triclinic cell (clamp tiny negatives from FP)
+    zfac_sq = 1.0 - cos_b**2 - ((cos_a - cos_b*cos_g) / max(sin_g, 1e-12))**2
+    zfac_sq = max(zfac_sq, 0.0)
+
+    v2y_A = b_A * sin_g
+    v3z_A = c_A * np.sqrt(zfac_sq)
+    return np.array([a_A, v2y_A, v3z_A], dtype=float)
+
+
+def _normalize_neighbors_1d(dists, idxs):
+    """Normalize capped_distance outputs for ONE center to 1D float/int arrays."""
+    if isinstance(idxs, np.ndarray) and idxs.dtype == object:
+        return np.asarray(dists[0], float), np.asarray(idxs[0], int)
+    if np.ndim(idxs) == 2:
+        return np.asarray(dists[0], float), np.asarray(idxs[0], int)
+    # already 1D
+    return np.asarray(dists, float), np.asarray(idxs, int)
+
+
+def _q_from_neighbor_indices(li, neigh_idx, pos):
+    """Assumes neigh_idx is 1D of ints, may include >4 neighbors; returns scalar q or np.nan."""
+    if neigh_idx.size < 4:
+        return np.nan
+    vecs = pos[neigh_idx] - pos[li]             # (m,3)
+    d2 = np.einsum('ij,ij->i', vecs, vecs)
+    order = np.argsort(d2)[:4]                  # 4 nearest among those within rcut
+    nn = neigh_idx[order]
+    v = pos[nn] - pos[li]                       # (4,3)
+    n = np.linalg.norm(v, axis=1)
+    if np.any(n == 0.0):
+        return np.nan
+    qsum = 0.0
+    for i in range(3):
+        for j in range(i+1, 4):
+            cospsi = float(np.dot(v[i], v[j])/(n[i]*n[j]))
+            qsum += (cospsi + 1.0/3.0)**2
+    return 1.0 - (3.0/8.0)*qsum
+
+
+def tetrahedral_q_for_one(local_idx: int, pos: np.ndarray, box: np.ndarray, rcut_A: float) -> tuple[float, int]:
+    """
+    Tetrahedral order parameter q for water O at `local_idx` using neighbors within `rcut_A` (Å).
+    Returns:
+        (q_scalar, cnt) where q_scalar is a Python float (or math.nan) and cnt is the # of neighbor O's (excl. self).
+    Notes:
+        - Robust to 1D/2D/object outputs from capped_distance.
+        - Removes self before counting/sorting.
+        - Picks the 4 NEAREST among neighbors within rcut_A.
+    """
+    center = pos[local_idx][np.newaxis, :]                      # shape (1,3)
+    dists, idxs = capped_distance(center, pos, max_cutoff=rcut_A, box=box)
+    d1, i1 = _normalize_neighbors(dists, idxs)                  # 1D arrays
+
+    # remove self if present
+    mask = (i1 != local_idx)
+    i1 = i1[mask]
+    d1 = d1[mask]
+
+    cnt = int(i1.size)
+    if cnt < 4:
+        return (math.nan, cnt)
+
+    # choose the 4 nearest neighbors
+    order = np.argsort(d1)[:4]
+    nn = np.array(i1[order], dtype=int).ravel()                 # (4,)
+    vecs = pos[nn] - pos[local_idx]                             # (4,3)
+    norms = np.linalg.norm(vecs, axis=1)
+
+    if np.any(norms == 0.0):
+        return (math.nan, cnt)
+
+    qsum = 0.0
+    for i in range(3):
+        vi = vecs[i]
+        ni = norms[i]
+        for j in range(i+1, 4):
+            vj = vecs[j]
+            nj = norms[j]
+            cospsi = float(np.dot(vi, vj) / (ni * nj))          # scalar
+            qsum += (cospsi + 1.0/3.0) ** 2
+
+    q = 1.0 - (3.0/8.0) * qsum
+    return (float(q), cnt)
+
+
+
+def classify_frame_flags(
+    u: mda.Universe,
+    sel_protein: str,
+    sel_water: str,
+    cutoff: float,     # Å or nm as you’re using elsewhere; just be consistent with selection units
+    rcut: float,       # neighbor search radius for q (Å if using MDAnalysis defaults)
+    q_thresh: float,
+    stride: int,
+    q_mode: str,
+    q_low_A: float,
+    q_high_A: float,
+) -> Tuple[Dict[int, np.ndarray], float, List[int]]:
+
+    waters = u.select_atoms(sel_water)
+    shell_sel = u.select_atoms(
+        f"(around {cutoff} {sel_protein}) and ({sel_water})",
+        updating=True
+    )
+
+    # global -> local index map for the selected water oxygens (build once)
+    water_atoms = waters.atoms
+    g2l = {int(g): i for i, g in enumerate(water_atoms.indices)}
+
+    # estimate dt (ps) from sampled frames
+    times = [ts.time for ts in u.trajectory[::stride]]
+    times = np.asarray(times, float)
+    if len(times) >= 2:
+        dt_ps = float(np.median(np.diff(times)))
+    else:
+        dt_ps = float(getattr(u.trajectory, "dt", 1.0))
+
+    # containers
+    flags: Dict[int, List[bool]] = {}    # KEYED BY GLOBAL O-ATOM INDEX
+    frame_indices: List[int] = []
+
+    # iterate frames
+    u.trajectory[0]
+    sampled = 0
+    for abs_fi, ts in enumerate(u.trajectory):
+        if abs_fi % stride != 0:
+            continue
+        sampled += 1
+        frame_indices.append(abs_fi)
+        box = ts.dimensions.copy()
+
+        # Build current shell lists once
+        gi_list, li_list = [], []
+        for atom in shell_sel.atoms:               # O atoms per your sel_water
+            gi = int(atom.index)                   # global
+            li = g2l.get(gi)                       # local in waters.positions
+            if li is not None:
+                gi_list.append(gi)
+                li_list.append(li)
+        current_keys = set(gi_list)
+
+        pass_keys = set()
+        qvals_for_log = []
+
+        if not gi_list:
+            # no shell waters this frame → fall through to padding/append
+            keys_to_update = set(flags.keys())
+        else:
+            # === CHOOSE ONE MODE ===
+            if q_mode == "wl":
+                # Vectorized q via your Fortran-backed function
+                subPos = waters.positions[np.asarray(li_list, dtype=int)]  # (Nshell,3) Å
+                Pos    = waters.positions                                   # (Nall,3) Å
+                Box    = dims_to_gro3_A(box)                                # A, GRO-3 number
+
+                qVals = wp.getOrderParamqFourO(subPos, Pos, Box, lowCut=q_low_A, highCut=q_high_A)  # returns shape (Nshell,)
+                # Threshold + logging
+                for gi, q in zip(gi_list, qVals):
+                    if not math.isnan(float(q)):
+                        qvals_for_log.append(float(q))
+                        if q >= q_thresh:
+                            pass_keys.add(gi)
+
+            elif q_mode == "python":
+                # Python per-atom q (cutoff or k4 depending on your tetrahedral_q_for_one)
+                for gi, li in zip(gi_list, li_list):
+                    qval, cnt = tetrahedral_q_for_one(li, waters.positions, box, rcut)
+                    if cnt >= 4 and not math.isnan(float(qval)):
+                        qvals_for_log.append(float(qval))
+                        if qval >= q_thresh:
+                            pass_keys.add(gi)
+            else:
+                raise ValueError(f"Unknown q_mode: {q_mode}")
+
+            # log percentiles every 10th sampled frame
+            if sampled % 10 == 0:
+                if qvals_for_log:
+                    p = np.percentile(np.array(qvals_for_log, float), [5, 25, 50, 75, 95])
+                    logging.debug(
+                        f"frame {sampled:4d}: shell={len(current_keys):4d} "
+                        f"q%=[{p[0]:.2f},{p[1]:.2f},{p[2]:.2f},{p[3]:.2f},{p[4]:.2f}] "
+                        f"q_pass={len(pass_keys):4d}"
+                    )
+                else:
+                    logging.debug(
+                        f"frame {sampled:4d}: shell={len(current_keys):4d} q%=[none] q_pass=0"
+                    )
+
+        # union of keys we must update this frame (all series kept same length)
+        keys_to_update = set(flags.keys()) | current_keys
+
+        # backfill any brand-new keys with False up to previous frame count
+        backfill_len = sampled - 1
+        for gi in current_keys:
+            if gi not in flags:
+                flags[gi] = [False] * backfill_len
+
+        # append exactly one value per key for THIS frame
+        for gi in keys_to_update:
+            flags[gi].append(gi in pass_keys)
+
+        logging.debug(
+            f"frame {sampled:5d}: shell_atoms={len(current_keys):5d}, pass_q={len(pass_keys):5d}"
+        )
+
+    # safety: normalize lengths (should already match)
+    final_len = sampled
+    for gi, arr in flags.items():
+        if len(arr) < final_len:
+            arr.extend([False] * (final_len - len(arr)))
+
+    flags_np = {gi: np.asarray(arr, dtype=bool) for gi, arr in flags.items()}
+    return flags_np, dt_ps, frame_indices
+
+
+
+def lifetimes_from_flags(arr: np.ndarray, dt_ps: float, intermittent_ps: float = 0.0) -> List[float]:
+    """
+    Turn a boolean time series into a list of ON-interval lifetimes (ps).
+    If intermittent_ps > 0, brief OFF gaps <= intermittent_ps are bridged.
+    """
+    if arr.size == 0:
+        return []
+
+    if intermittent_ps <= 0.0:
+        # Continuous: simple run-length encoding of True segments
+        lifetimes = []
+        run = 0
+        for v in arr:
+            if v:
+                run += 1
+            else:
+                if run > 0:
+                    lifetimes.append(run * dt_ps)
+                    run = 0
+        if run > 0:
+            lifetimes.append(run * dt_ps)
+        return lifetimes
+
+    # Intermittent: merge runs if False gaps are short
+    gap_max_frames = int(round(intermittent_ps / dt_ps))
+    # Convert to 0/1
+    x = arr.astype(np.int8)
+    lifetimes = []
+    i = 0
+    n = len(x)
+    while i < n:
+        if x[i] == 1:
+            # start run
+            j = i + 1
+            while j < n:
+                if x[j] == 1:
+                    j += 1
+                    continue
+                # found a gap of zeros; measure its length
+                g0 = j
+                while j < n and x[j] == 0:
+                    j += 1
+                gap_len = j - g0
+                # if gap is small enough and followed by ones, bridge it
+                if gap_len <= gap_max_frames and j < n and x[j] == 1:
+                    continue  # stay in the run, effectively merging
+                else:
+                    break  # end of run
+            lifetimes.append((j - i) * dt_ps)
+            i = j
+        else:
+            i += 1
+    return lifetimes
+
+
+def survival_function(flags: Dict[int, np.ndarray], tmax: int) -> np.ndarray:
+    """
+    Properly normalized intermittent survival:
+      C(t) = sum_{i} sum_{t0} h_i(t0) h_i(t0 + t) / sum_{i} sum_{t0} h_i(t0)
+    where h_i are 0/1 flags (per frame). Returns C with C[0] == 1.
+    """
+    if not flags:
+        return np.zeros(0, float)
+
+    # Ensure all arrays have equal length
+    Ls = {len(arr) for arr in flags.values()}
+    if len(Ls) != 1:
+        raise ValueError("Flag arrays must all have same length")
+    L = Ls.pop()
+    tmax = min(tmax, L)
+
+    C = np.zeros(tmax, dtype=float)
+    for lag in range(tmax):
+        num = 0  # numerator: h(t0) h(t0+lag)
+        den = 0  # denominator: h(t0)
+        # accumulate over molecules
+        for arr in flags.values():
+            # valid window for this lag
+            nwin = L - lag
+            if nwin <= 0:
+                continue
+            a0 = arr[:nwin].astype(np.uint8)
+            at = arr[lag:].astype(np.uint8)
+            den += int(a0.sum())
+            # elementwise AND -> count joint 1s
+            num += int((a0 & at).sum())
+        C[lag] = (num / den) if den > 0 else 0.0
+
+    # C[0] should be exactly 1.0 (up to integer arithmetic)
+    return C
+
+
+def survival_from_starts(flags: dict[int, np.ndarray], tmax: int) -> np.ndarray:
+    """
+    Start-conditioned survival:
+      C[k] = (# of runs with length >= k+1) / (# of runs), for k = 0..tmax-1
+    All flag arrays must have identical length.
+    """
+    if not flags:
+        return np.zeros(0, float)
+
+    Ls = {len(a) for a in flags.values()}
+    if len(Ls) != 1:
+        raise ValueError("Flag arrays must all have same length")
+    L = Ls.pop()
+    tmax = min(tmax, L)
+
+    C = np.zeros(tmax, dtype=float)
+    n_runs = 0
+
+    for arr in flags.values():
+        x = arr.astype(np.uint8)
+        i = 0
+        while i < L:
+            if x[i]:
+                # start of a run (either i==0 or x[i-1]==0 implicitly by how we advance)
+                run_len = 1
+                i += 1
+                while i < L and x[i]:
+                    run_len += 1
+                    i += 1
+                m = min(run_len, tmax)
+                C[:m] += 1.0
+                n_runs += 1
+            else:
+                i += 1
+
+    if n_runs > 0:
+        C /= float(n_runs)
+    return C
+
+
+def main():
+    args = parse_args()
+    setup_logging(args.verbose)
+    logging.info("Loading trajectory...")
+    u = mda.Universe(args.top, args.traj)
+
+    flags, dt_ps, frame_idx = classify_frame_flags(
+        u,
+        sel_protein=args.sel_protein,
+        sel_water=args.sel_water,
+        cutoff=args.cutoff,
+        rcut=args.rcut,
+        q_thresh=args.q_thresh,
+        stride=args.stride,
+        q_mode=args.q_mode,
+        q_low_A=args.q_low_A,
+        q_high_A=args.q_high_A
+    )
+
+    logging.info(f"Computing lifetimes (intermittent_ps={args.intermittent_ps:.3f})...")
+    all_lifetimes = []
+    per_res_counts = []
+    for rid, arr in flags.items():
+        lifetimes = lifetimes_from_flags(arr, dt_ps, intermittent_ps=args.intermittent_ps)
+        all_lifetimes.extend(lifetimes)
+        per_res_counts.append(len(lifetimes))
+
+    mean_tau_cont = np.mean(all_lifetimes) if all_lifetimes else 0.0
+    median_tau = np.median(all_lifetimes) if all_lifetimes else 0.0
+    n_intervals = len(all_lifetimes)
+    n_series = len(flags)
+
+    logging.info("Computing survival function and correlation integral...")
+ 
+    #C = survival_function(flags, args.tmax_lag)
+    C = survival_from_starts(flags, tmax=args.tmax_lag or len(next(iter(flags.values()))))
+    tau_corr_ps = float(np.sum(C) * dt_ps)   # integrates to mean run length
+    plt.plot(C)
+    plt.show()
+    input("Press Enter")
+    #cum = np.cumsum(C) * dt_ps
+    #tau_corr_ps = float(cum[-1])  # full integral
+
+    # (optional) print where it converges
+    #k99 = int(np.argmax(cum >= 0.99 * cum[-1])) if cum[-1] > 0 else 0
+    #logging.info(f"C(t) integral converged by lag {k99} (t ≈ {k99*dt_ps:.1f} ps)")
+    #tau_corr_ps = float(np.trapz(C, dx=dt_ps)) if C.size > 0 else 0.0
+
+    # Save outputs
+    np.savetxt(f"{args.out_prefix}_lifetimes.csv", np.array(all_lifetimes, dtype=float), delimiter=",")
+    np.save(f"{args.out_prefix}_survival.npy", C)
+    np.savez_compressed(f"{args.out_prefix}_flags.npz", **{f"rid_{rid}": arr for rid, arr in flags.items()})
+
+    with open(f"{args.out_prefix}_summary.txt", "w") as fh:
+        fh.write("# Residence time summary\n")
+        fh.write(f"topology        : {args.top}\n")
+        fh.write(f"trajectory      : {args.traj}\n")
+        fh.write(f"stride          : {args.stride}\n")
+        fh.write(f"frames_sampled  : {len(frame_idx)}\n")
+        fh.write(f"dt_ps           : {dt_ps:.6f}\n")
+        fh.write(f"cutoff_A       : {args.cutoff:.3f}\n")
+        fh.write(f"rcut_A         : {args.rcut:.3f}\n")
+        fh.write(f"q_thresh        : {args.q_thresh:.3f}\n")
+        fh.write(f"intermittent_ps : {args.intermittent_ps:.3f}\n")
+        fh.write(f"n_resid_series  : {n_series}\n")
+        fh.write(f"n_intervals     : {n_intervals}\n")
+        fh.write(f"mean_tau_ps     : {mean_tau_cont:.6f}\n")
+        fh.write(f"median_tau_ps   : {median_tau:.6f}\n")
+        fh.write(f"tau_corr_ps     : {tau_corr_ps:.6f}\n")
+
+    logging.info("Done.")
+    logging.info(f"Mean continuous lifetime (ps): {mean_tau_cont:.3f}")
+    logging.info(f"Median continuous lifetime (ps): {median_tau:.3f}")
+    logging.info(f"Correlation-integral lifetime (ps): {tau_corr_ps:.3f}")
+    logging.info(f"Wrote: {args.out_prefix}_lifetimes.csv, {args.out_prefix}_survival.npy, "
+                 f"{args.out_prefix}_flags.npz, {args.out_prefix}_summary.txt")
+
+
+if __name__ == "__main__":
+    main()
