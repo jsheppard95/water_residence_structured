@@ -194,6 +194,29 @@ def tetrahedral_q_for_one(local_idx: int, pos: np.ndarray, box: np.ndarray, rcut
     return (float(q), cnt)
 
 
+# --- Bootstrap utilities ---
+def bootstrap_ci(values: np.ndarray, stat_fn, B: int = 5000, seed: int = 0, pct=(2.5, 97.5)):
+    """
+    Generic bootstrap CI for a 1D array of values (nan-safe).
+    - stat_fn is a function mapping array -> scalar (e.g., np.nanmean, np.nanmedian).
+    - Returns (stat, lo, hi, se) where se is the bootstrap std of the stat.
+    """
+    v = np.asarray(values, float)
+    v = v[~np.isnan(v)]
+    if v.size == 0:
+        return (float("nan"), float("nan"), float("nan"), float("nan"))
+    rng = np.random.default_rng(seed)
+    idx = rng.integers(0, v.size, size=(B, v.size))
+    # gather and compute statistic along axis=1
+    samples = v[idx]
+    stats = np.apply_along_axis(stat_fn, 1, samples)
+    stat = stat_fn(v)
+    lo, hi = np.percentile(stats, pct)
+    se = float(np.std(stats, ddof=1))
+    return (float(stat), float(lo), float(hi), se)
+
+
+
 def classify_frame_flags(
     u: mda.Universe,
     sel_protein: str,
@@ -523,23 +546,30 @@ def main():
     n_intervals = len(all_lifetimes)
     n_series = len(flags)
 
+    runs = np.array(all_lifetimes, float)  # ps
+    mean_stat, mean_lo, mean_hi, mean_se = bootstrap_ci(runs, np.nanmean, B=5000, seed=123)
+    med_stat,  med_lo,  med_hi,  med_se  = bootstrap_ci(runs, np.nanmedian, B=5000, seed=123)
+
+    logging.info(f"Mean RT = {mean_stat:.2f} ps  (95% CI {mean_lo:.2f}–{mean_hi:.2f}; SE {mean_se:.2f})")
+    logging.info(f"Median RT = {med_stat:.2f} ps (95% CI {med_lo:.2f}–{med_hi:.2f}; SE {med_se:.2f})")
+
+    # CI Sanity Check
+    N = runs.size
+    s = float(np.std(runs, ddof=1))
+    se = s / (N**0.5) if N else float("nan")
+    ci_half = 1.96*se
+    logging.info(f"N_runs={N}, stdev={s:.2f} ps, SE={se:.3f} ps, approx 95% half-width={ci_half:.3f} ps")
+
     logging.info("Computing survival function and correlation integral...")
  
     #C = survival_function(flags, args.tmax_lag)
     C = survival_from_starts(flags, tmax=args.tmax_lag or len(next(iter(flags.values()))))
     tau_corr_ps = float(np.sum(C) * dt_ps)   # integrates to mean run length
-    plt.plot(C)
-    plt.xlabel("time (ps)")
-    plt.ylabel("C(t), Tetrahedral Water in Solvation Shell")
-    plt.show()
-    input("Press Enter")
-    #cum = np.cumsum(C) * dt_ps
-    #tau_corr_ps = float(cum[-1])  # full integral
-
-    # (optional) print where it converges
-    #k99 = int(np.argmax(cum >= 0.99 * cum[-1])) if cum[-1] > 0 else 0
-    #logging.info(f"C(t) integral converged by lag {k99} (t ≈ {k99*dt_ps:.1f} ps)")
-    #tau_corr_ps = float(np.trapz(C, dx=dt_ps)) if C.size > 0 else 0.0
+    #plt.plot(C)
+    #plt.xlabel("time (ps)")
+    #plt.ylabel("C(t), Tetrahedral Water in Solvation Shell")
+    #plt.show()
+    #input("Press Enter")
 
     # Save outputs
     np.savetxt(f"{args.out_prefix}_lifetimes.csv", np.array(all_lifetimes, dtype=float), delimiter=",")
@@ -548,20 +578,24 @@ def main():
 
     with open(f"{args.out_prefix}_summary.txt", "w") as fh:
         fh.write("# Residence time summary\n")
-        fh.write(f"topology        : {args.top}\n")
-        fh.write(f"trajectory      : {args.traj}\n")
-        fh.write(f"stride          : {args.stride}\n")
-        fh.write(f"frames_sampled  : {len(frame_idx)}\n")
-        fh.write(f"dt_ps           : {dt_ps:.6f}\n")
-        fh.write(f"cutoff_A       : {args.cutoff:.3f}\n")
-        fh.write(f"rcut_A         : {args.rcut:.3f}\n")
-        fh.write(f"q_thresh        : {args.q_thresh:.3f}\n")
-        fh.write(f"intermittent_ps : {args.intermittent_ps:.3f}\n")
-        fh.write(f"n_resid_series  : {n_series}\n")
-        fh.write(f"n_intervals     : {n_intervals}\n")
-        fh.write(f"mean_tau_ps     : {mean_tau_cont:.6f}\n")
-        fh.write(f"median_tau_ps   : {median_tau:.6f}\n")
-        fh.write(f"tau_corr_ps     : {tau_corr_ps:.6f}\n")
+        fh.write(f"topology           : {args.top}\n")
+        fh.write(f"trajectory         : {args.traj}\n")
+        fh.write(f"stride             : {args.stride}\n")
+        fh.write(f"frames_sampled     : {len(frame_idx)}\n")
+        fh.write(f"dt_ps              : {dt_ps:.6f}\n")
+        fh.write(f"cutoff_A           : {args.cutoff:.3f}\n")
+        fh.write(f"rcut_A             : {args.rcut:.3f}\n")
+        fh.write(f"q_thresh           : {args.q_thresh:.3f}\n")
+        fh.write(f"intermittent_ps    : {args.intermittent_ps:.3f}\n")
+        fh.write(f"n_resid_series     : {n_series}\n")
+        fh.write(f"n_intervals        : {n_intervals}\n")
+        fh.write(f"mean_tau_ps        : {mean_tau_cont:.6f}\n")
+        fh.write(f"mean_tau_BS_ps     : {mean_stat:.6f}\n")
+        fh.write(f"mean_tau_95CI_ps   : [{mean_lo:.6f}, {mean_hi:.6f}]\n")
+        fh.write(f"median_tau_ps      : {median_tau:.6f}\n")
+        fh.write(f"median_tau_BS_ps   : {med_stat:.6f}\n")
+        fh.write(f"median_tau_95CI_ps : [{med_lo:.6f}, {med_hi:.6f}]\n")
+        fh.write(f"tau_corr_ps        : {tau_corr_ps:.6f}\n")
 
     logging.info("Done.")
     logging.info(f"Mean continuous lifetime (ps): {mean_tau_cont:.3f}")
