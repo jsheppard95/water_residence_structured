@@ -35,6 +35,7 @@ import math
 import matplotlib.pyplot as plt
 from MDAnalysis.lib.distances import capped_distance
 import water_properties as wp
+import waterlib as wl
 
 
 def parse_args():
@@ -68,12 +69,50 @@ def parse_args():
                 help="High cutoff (Å) for nearest-neighbor search in wl.getOrderParamq (default 5.0)")
     p.add_argument("--q-low-A", type=float, default=0.0,
                 help="Low cutoff (Å) for nearest-neighbor search in wl.getOrderParamq (default 0.0)")
+    p.add_argument("--geom-mode", choices=["q", "angles"], default="q",
+                help="Use tetrahedral order parameter (q) or angle windows for geometry")
+    p.add_argument("--angle-low", type=float, default=100.0,
+                help="Lower bound of angle window in degrees (e.g., 100 for tetrahedral)")
+    p.add_argument("--angle-high", type=float, default=120.0,
+                help="Upper bound of angle window in degrees (e.g., 120 for tetrahedral)")
+    p.add_argument("--angle-rule", choices=["any","count","median"], default="any",
+                help="Reduce the 6 NN angles to a per-water flag: "
+                        "'any'→any angle in window; 'count'→at least --angle-k in window; "
+                        "'median'→median angle in window lies in range")
+    p.add_argument("--angle-k", type=int, default=1,
+                help="If --angle-rule=count, require at least K of 6 angles in the window")
     return p.parse_args()
 
 
 def setup_logging(verbose: bool):
     lvl = logging.DEBUG if verbose else logging.INFO
     logging.basicConfig(level=lvl, format="%(asctime)s | %(levelname)s | %(message)s")
+
+
+def _angles_flag_from_six(angles_deg: np.ndarray,
+                          lo: float, hi: float,
+                          rule: str = "any", k: int = 1) -> bool:
+    """Reduce the 6 angles (deg) to a per-water boolean under a window [lo,hi]."""
+    within = (angles_deg >= lo) & (angles_deg <= hi)
+    if rule == "any":
+        return bool(np.any(within))
+    elif rule == "count":
+        return bool(np.count_nonzero(within) >= k)
+    elif rule == "median":
+        return bool((np.median(angles_deg) >= lo) and (np.median(angles_deg) <= hi))
+    else:
+        raise ValueError(f"unknown angle rule: {rule}")
+
+def _six_angles_for_center(apos: np.ndarray, nn_pos: np.ndarray, BoxDims_A: np.ndarray) -> np.ndarray:
+    """
+    Use your Fortran to get the 6 pairwise angles (deg) between the 4 NN vectors around center apos.
+    nn_pos must be (4,3) in Å, already PBC-reimaged around apos.
+    """
+    # wl.tetracosang(center, neighbors(4,3), Box) -> (4,4) deg, symmetric, zero diagonal
+    angMat = wl.tetracosang(apos, nn_pos, BoxDims_A)
+    angs = angMat[np.triu_indices(4, k=1)].astype(float)  # 6 values, deg
+    return angs
+
 
 
 def _normalize_neighbors(dists, idxs):
@@ -107,36 +146,6 @@ def dims_to_gro3_A(dim6):
     v2y_A = b_A * sin_g
     v3z_A = c_A * np.sqrt(zfac_sq)
     return np.array([a_A, v2y_A, v3z_A], dtype=float)
-
-
-def _normalize_neighbors_1d(dists, idxs):
-    """Normalize capped_distance outputs for ONE center to 1D float/int arrays."""
-    if isinstance(idxs, np.ndarray) and idxs.dtype == object:
-        return np.asarray(dists[0], float), np.asarray(idxs[0], int)
-    if np.ndim(idxs) == 2:
-        return np.asarray(dists[0], float), np.asarray(idxs[0], int)
-    # already 1D
-    return np.asarray(dists, float), np.asarray(idxs, int)
-
-
-def _q_from_neighbor_indices(li, neigh_idx, pos):
-    """Assumes neigh_idx is 1D of ints, may include >4 neighbors; returns scalar q or np.nan."""
-    if neigh_idx.size < 4:
-        return np.nan
-    vecs = pos[neigh_idx] - pos[li]             # (m,3)
-    d2 = np.einsum('ij,ij->i', vecs, vecs)
-    order = np.argsort(d2)[:4]                  # 4 nearest among those within rcut
-    nn = neigh_idx[order]
-    v = pos[nn] - pos[li]                       # (4,3)
-    n = np.linalg.norm(v, axis=1)
-    if np.any(n == 0.0):
-        return np.nan
-    qsum = 0.0
-    for i in range(3):
-        for j in range(i+1, 4):
-            cospsi = float(np.dot(v[i], v[j])/(n[i]*n[j]))
-            qsum += (cospsi + 1.0/3.0)**2
-    return 1.0 - (3.0/8.0)*qsum
 
 
 def tetrahedral_q_for_one(local_idx: int, pos: np.ndarray, box: np.ndarray, rcut_A: float) -> tuple[float, int]:
@@ -185,7 +194,6 @@ def tetrahedral_q_for_one(local_idx: int, pos: np.ndarray, box: np.ndarray, rcut
     return (float(q), cnt)
 
 
-
 def classify_frame_flags(
     u: mda.Universe,
     sel_protein: str,
@@ -194,9 +202,14 @@ def classify_frame_flags(
     rcut: float,       # neighbor search radius for q (Å if using MDAnalysis defaults)
     q_thresh: float,
     stride: int,
+    geom_mode: str,
     q_mode: str,
     q_low_A: float,
     q_high_A: float,
+    angle_low: float,
+    angle_high: float,
+    angle_rule: str,
+    angle_k: int
 ) -> Tuple[Dict[int, np.ndarray], float, List[int]]:
 
     waters = u.select_atoms(sel_water)
@@ -244,10 +257,14 @@ def classify_frame_flags(
         pass_keys = set()
         qvals_for_log = []
 
-        if not gi_list:
-            # no shell waters this frame → fall through to padding/append
-            keys_to_update = set(flags.keys())
-        else:
+
+        if gi_list:
+            subPos = waters.positions[np.asarray(li_list, int)]  # (Nshell,3) Å
+            Pos    = waters.positions                             # (Nall,3) Å
+            BoxA3  = dims_to_gro3_A(box)                          # Å (GRO-3)
+
+
+        if geom_mode == "q":
             # === CHOOSE ONE MODE ===
             if q_mode == "wl":
                 # Vectorized q via your Fortran-backed function
@@ -274,6 +291,27 @@ def classify_frame_flags(
             else:
                 raise ValueError(f"Unknown q_mode: {q_mode}")
 
+        elif geom_mode == "angles":
+            # Find neighbors once via WL; for each center, pick 4 nearest and compute 6 angles
+            # Use the same neighbor finder as your q path so definitions match
+            # nearNeighbs: boolean mask per center over Pos rows (Å within [q_low_A, q_high_A])
+            nearNeighbs = wl.nearneighbors(subPos, Pos, BoxA3, q_low_A, q_high_A).astype(bool)
+
+            for (gi, li, apos, mask) in zip(gi_list, li_list, subPos, nearNeighbs):
+                # positions of neighbors reimaged around center
+                neighPos = wl.reimage(Pos[mask], apos, BoxA3)  # (M,3) Å
+                if neighPos.shape[0] < 4:
+                    continue
+                d = np.linalg.norm(neighPos - apos, axis=1)
+                nn_idx = np.argsort(d)[:4]
+                nn_pos = neighPos[nn_idx]                      # (4,3)
+
+                angs_deg = _six_angles_for_center(apos, nn_pos, BoxA3)  # (6,)
+                if _angles_flag_from_six(angs_deg, angle_low, angle_high,
+                                        rule=angle_rule, k=angle_k):
+                    pass_keys.add(gi)
+
+
             # log percentiles every 10th sampled frame
             if sampled % 10 == 0:
                 if qvals_for_log:
@@ -287,7 +325,8 @@ def classify_frame_flags(
                     logging.debug(
                         f"frame {sampled:4d}: shell={len(current_keys):4d} q%=[none] q_pass=0"
                     )
-
+        else:
+            raise ValueError(f"Unknown geom_mode: {geom_mode}")
         # union of keys we must update this frame (all series kept same length)
         keys_to_update = set(flags.keys()) | current_keys
 
@@ -313,7 +352,6 @@ def classify_frame_flags(
 
     flags_np = {gi: np.asarray(arr, dtype=bool) for gi, arr in flags.items()}
     return flags_np, dt_ps, frame_indices
-
 
 
 def lifetimes_from_flags(arr: np.ndarray, dt_ps: float, intermittent_ps: float = 0.0) -> List[float]:
@@ -462,9 +500,14 @@ def main():
         rcut=args.rcut,
         q_thresh=args.q_thresh,
         stride=args.stride,
+        geom_mode=args.geom_mode,
         q_mode=args.q_mode,
         q_low_A=args.q_low_A,
-        q_high_A=args.q_high_A
+        q_high_A=args.q_high_A,
+        angle_low=args.angle_low,
+        angle_high=args.angle_high,
+        angle_rule=args.angle_rule,
+        angle_k=args.angle_k
     )
 
     logging.info(f"Computing lifetimes (intermittent_ps={args.intermittent_ps:.3f})...")
@@ -486,6 +529,8 @@ def main():
     C = survival_from_starts(flags, tmax=args.tmax_lag or len(next(iter(flags.values()))))
     tau_corr_ps = float(np.sum(C) * dt_ps)   # integrates to mean run length
     plt.plot(C)
+    plt.xlabel("time (ps)")
+    plt.ylabel("C(t), Tetrahedral Water in Solvation Shell")
     plt.show()
     input("Press Enter")
     #cum = np.cumsum(C) * dt_ps
