@@ -32,7 +32,6 @@ from typing import Dict, Tuple, List
 import numpy as np
 import MDAnalysis as mda
 import math
-import matplotlib.pyplot as plt
 from MDAnalysis.lib.distances import capped_distance
 import water_properties as wp
 import waterlib as wl
@@ -81,6 +80,14 @@ def parse_args():
                         "'median'→median angle in window lies in range")
     p.add_argument("--angle-k", type=int, default=1,
                 help="If --angle-rule=count, require at least K of 6 angles in the window")
+    p.add_argument("--max-bridged-gaps-per-run", type=int, default=None,
+                help="Max number of OFF gaps (<= intermittent_ps) allowed to be bridged inside one episode. "
+                        "Default None = unlimited (subject to --max-cum-off-ps). 0 = continuous.")
+    p.add_argument("--max-cum-off-ps", type=float, default=100000000.0,
+                help="Max cumulative bridged OFF time per episode (ps). Default large -> none.")
+    p.add_argument("--min-on-island-ps", type=float, default=20.0,
+                help="Minimum ON island length (ps) to keep when chaining; shorter ON blips are ignored. Default 20.")
+
     return p.parse_args()
 
 
@@ -377,58 +384,97 @@ def classify_frame_flags(
     return flags_np, dt_ps, frame_indices
 
 
-def lifetimes_from_flags(arr: np.ndarray, dt_ps: float, intermittent_ps: float = 0.0) -> List[float]:
+def lifetimes_from_flags(
+    arr: np.ndarray,
+    dt_ps: float,
+    intermittent_ps: float = 0.0,
+    *,
+    max_bridged_gaps_per_run: int | None = None,  # e.g., 1 for single-gap rule
+    max_cum_off_ps: float | None = None,          # e.g., 80.0 caps total bridged OFF
+    min_on_island_ps: float = 0.0                 # e.g., 20.0 ignores 1-frame ON blips
+) -> list[float]:
     """
-    Turn a boolean time series into a list of ON-interval lifetimes (ps).
-    If intermittent_ps > 0, brief OFF gaps <= intermittent_ps are bridged.
+    Return ON-interval lifetimes (ps) from a boolean series.
+    Bridging:
+      - per-gap: merge OFF gaps <= intermittent_ps
+      - optional: limit # of bridged gaps per run and/or cumulative bridged OFF time
+      - optional: require ON islands to be at least min_on_island_ps to count/keep
     """
-    if arr.size == 0:
-        return []
-
-    if intermittent_ps <= 0.0:
-        # Continuous: simple run-length encoding of True segments
-        lifetimes = []
-        run = 0
-        for v in arr:
-            if v:
-                run += 1
-            else:
-                if run > 0:
-                    lifetimes.append(run * dt_ps)
-                    run = 0
-        if run > 0:
-            lifetimes.append(run * dt_ps)
+    x = arr.astype(np.int8)
+    n = len(x)
+    lifetimes: list[float] = []
+    if n == 0:
         return lifetimes
 
-    # Intermittent: merge runs if False gaps are short
-    gap_max_frames = int(round(intermittent_ps / dt_ps))
-    # Convert to 0/1
-    x = arr.astype(np.int8)
-    lifetimes = []
+    gap_max = int(round(intermittent_ps / dt_ps)) if intermittent_ps > 0 else 0
+    min_on_frames = int(round(min_on_island_ps / dt_ps)) if min_on_island_ps > 0 else 0
+    max_cum_off_frames = int(round(max_cum_off_ps / dt_ps)) if max_cum_off_ps else None
+
     i = 0
-    n = len(x)
     while i < n:
-        if x[i] == 1:
-            # start run
-            j = i + 1
-            while j < n:
-                if x[j] == 1:
-                    j += 1
-                    continue
-                # found a gap of zeros; measure its length
-                g0 = j
-                while j < n and x[j] == 0:
-                    j += 1
-                gap_len = j - g0
-                # if gap is small enough and followed by ones, bridge it
-                if gap_len <= gap_max_frames and j < n and x[j] == 1:
-                    continue  # stay in the run, effectively merging
-                else:
-                    break  # end of run
-            lifetimes.append((j - i) * dt_ps)
-            i = j
-        else:
+        # find start of ON
+        while i < n and x[i] == 0:
             i += 1
+        if i >= n:
+            break
+
+        start = i
+        bridged = 0
+        cum_off = 0
+        while i < n:
+            # extend through ON island
+            j = i + 1
+            while j < n and x[j] == 1:
+                j += 1
+            on_len = j - i
+
+            # optional: ignore too-short ON blips (don’t let 1-frame positives keep chaining)
+            if min_on_frames and on_len < min_on_frames:
+                # treat this short ON as OFF (erase it)
+                x[i:j] = 0
+                i = j
+                # do not end the current run; keep searching from j
+                continue
+
+            # reached end or next is OFF
+            k = j
+            # measure OFF gap following this ON island
+            off_len = 0
+            while k < n and x[k] == 0:
+                off_len += 1
+                k += 1
+
+            # if end, close the run
+            if k >= n:
+                i = k
+                break
+
+            # decide whether to bridge this OFF gap
+            can_bridge = (gap_max > 0 and off_len > 0 and off_len <= gap_max)
+            if can_bridge:
+                # limits: number of gaps and cumulative OFF
+                if (max_bridged_gaps_per_run is not None and bridged >= max_bridged_gaps_per_run):
+                    # stop bridging due to gap-count limit
+                    i = j  # end run before this OFF gap
+                    break
+                if (max_cum_off_frames is not None and (cum_off + off_len) > max_cum_off_frames):
+                    # stop bridging due to cumulative OFF cap
+                    i = j
+                    break
+                # bridge: include OFF gap and continue with next ON island
+                bridged += 1
+                cum_off += off_len
+                i = k  # continue run after the gap
+                continue
+            else:
+                # OFF gap too large: end run before the gap
+                i = j
+                break
+
+        # record the run from 'start' to current i
+        if i > start:
+            lifetimes.append((i - start) * dt_ps)
+
     return lifetimes
 
 
@@ -537,7 +583,7 @@ def main():
     all_lifetimes = []
     per_res_counts = []
     for rid, arr in flags.items():
-        lifetimes = lifetimes_from_flags(arr, dt_ps, intermittent_ps=args.intermittent_ps)
+        lifetimes = lifetimes_from_flags(arr, dt_ps, intermittent_ps=args.intermittent_ps, max_bridged_gaps_per_run=args.max_bridged_gaps_per_run, max_cum_off_ps=args.max_cum_off_ps, min_on_island_ps=args.min_on_island_ps)
         all_lifetimes.extend(lifetimes)
         per_res_counts.append(len(lifetimes))
 
@@ -587,6 +633,8 @@ def main():
         fh.write(f"rcut_A             : {args.rcut:.3f}\n")
         fh.write(f"q_thresh           : {args.q_thresh:.3f}\n")
         fh.write(f"intermittent_ps    : {args.intermittent_ps:.3f}\n")
+        fh.write(f"max_cum_off_ps    : {args.max_cum_off_ps:.3f}\n")
+        fh.write(f"min_on_island_ps    : {args.min_on_island_ps:.3f}\n")
         fh.write(f"n_resid_series     : {n_series}\n")
         fh.write(f"n_intervals        : {n_intervals}\n")
         fh.write(f"mean_tau_ps        : {mean_tau_cont:.6f}\n")
