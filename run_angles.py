@@ -6,23 +6,23 @@ import csv
 # === USER CONFIG ===
 # Fill in your file paths (one top+traj per pressure)
 PRESSURES = {
-#    "1bar": {"top": "2V1A_FMN/full_trajec/start_200ns_renum.pdb", "traj": "2V1A_FMN/full_trajec/npt_pbc_490-500ns.xtc"},
+    "1bar": {"top": "2V1A_FMN/full_trajec/start_200ns_renum.pdb", "traj": "2V1A_FMN/full_trajec/npt_pbc_490-500ns.xtc"},
     "3kbar": {"top": "2V1A_Unfold_Solvate/sim-3kbar/full_trajec/clust0.pdb", "traj": "2V1A_Unfold_Solvate/sim-3kbar/full_trajec/npt_pbc_490-500ns.xtc"},
-#    "3kbar0.030ns":  {"top": "2V1A_Unfold_Solvate/sim-3kbar/full_trajec/sasar_chpts/2v1a-MD_0.030ns/npt_200ns.pdb",  "traj": "2V1A_Unfold_Solvate/sim-3kbar/full_trajec/sasar_chpts/2v1a-MD_0.030ns/npt_pbc_490-500.xtc"},
-#    "3kbar5ns": {"top": "2V1A_Unfold_Solvate/sim-3kbar/full_trajec/sasar_chpts/2v1a-MD_5ns/npt_200ns.pdb", "traj": "2V1A_Unfold_Solvate/sim-3kbar/full_trajec/sasar_chpts/2v1a-MD_5ns/npt_pbc_490-500.xtc"},
-#    "3kbar10ns": {"top": "2V1A_Unfold_Solvate/sim-3kbar/full_trajec/sasar_chpts/2v1a-MD_10ns/npt_200ns.pdb", "traj": "2V1A_Unfold_Solvate/sim-3kbar/full_trajec/sasar_chpts/2v1a-MD_10ns/npt_pbc_490-500.xtc"},
-#    "3kbar24.320ns": {"top": "2V1A_Unfold_Solvate/sim-3kbar/full_trajec/sasar_chpts/2v1a-MD_24.320ns/npt_200ns.pdb", "traj": "2V1A_Unfold_Solvate/sim-3kbar/full_trajec/sasar_chpts/2v1a-MD_24.320ns/npt_pbc_490-500.xtc"},
-#    "3kbar55.740ns": {"top": "2V1A_Unfold_Solvate/sim-3kbar/full_trajec/sasar_chpts/2v1a-MD_55.740ns/npt_200ns.pdb", "traj": "2V1A_Unfold_Solvate/sim-3kbar/full_trajec/sasar_chpts/2v1a-MD_55.740ns/npt_pbc_490-500.xtc"},
-#    "3kbar106.170ns": {"top": "2V1A_Unfold_Solvate/sim-3kbar/full_trajec/sasar_chpts/2v1a-MD_106.170ns/npt_200ns.pdb", "traj": "2V1A_Unfold_Solvate/sim-3kbar/full_trajec/sasar_chpts/2v1a-MD_106.170ns/npt_pbc_490-500.xtc"},
-#    "3kbar142.750ns": {"top": "2V1A_Unfold_Solvate/sim-3kbar/full_trajec/sasar_chpts/2v1a-MD_142.750ns/npt_200ns.pdb", "traj": "2V1A_Unfold_Solvate/sim-3kbar/full_trajec/sasar_chpts/2v1a-MD_142.750ns/npt_pbc_490-500.xtc"},
-#    "3kbar200ns": {"top": "2V1A_Unfold_Solvate/sim-3kbar/full_trajec/sasar_chpts/2v1a-MD_200ns/npt_200ns.pdb", "traj": "2V1A_Unfold_Solvate/sim-3kbar/full_trajec/sasar_chpts/2v1a-MD_200ns/npt_pbc_490-500.xtc"}
+    "3kbar0.030ns":  {"top": "2V1A_Unfold_Solvate/sim-3kbar/full_trajec/sasar_chpts/2v1a-MD_0.030ns/npt_200ns.pdb",  "traj": "2V1A_Unfold_Solvate/sim-3kbar/full_trajec/sasar_chpts/2v1a-MD_0.030ns/npt_pbc_490-500.xtc"},
+    "3kbar5ns": {"top": "2V1A_Unfold_Solvate/sim-3kbar/full_trajec/sasar_chpts/2v1a-MD_5ns/npt_200ns.pdb", "traj": "2V1A_Unfold_Solvate/sim-3kbar/full_trajec/sasar_chpts/2v1a-MD_5ns/npt_pbc_490-500.xtc"},
+    "3kbar10ns": {"top": "2V1A_Unfold_Solvate/sim-3kbar/full_trajec/sasar_chpts/2v1a-MD_10ns/npt_200ns.pdb", "traj": "2V1A_Unfold_Solvate/sim-3kbar/full_trajec/sasar_chpts/2v1a-MD_10ns/npt_pbc_490-500.xtc"},
+    "3kbar24.320ns": {"top": "2V1A_Unfold_Solvate/sim-3kbar/full_trajec/sasar_chpts/2v1a-MD_24.320ns/npt_200ns.pdb", "traj": "2V1A_Unfold_Solvate/sim-3kbar/full_trajec/sasar_chpts/2v1a-MD_24.320ns/npt_pbc_490-500.xtc"},
+    "3kbar55.740ns": {"top": "2V1A_Unfold_Solvate/sim-3kbar/full_trajec/sasar_chpts/2v1a-MD_55.740ns/npt_200ns.pdb", "traj": "2V1A_Unfold_Solvate/sim-3kbar/full_trajec/sasar_chpts/2v1a-MD_55.740ns/npt_pbc_490-500.xtc"},
+    "3kbar106.170ns": {"top": "2V1A_Unfold_Solvate/sim-3kbar/full_trajec/sasar_chpts/2v1a-MD_106.170ns/npt_200ns.pdb", "traj": "2V1A_Unfold_Solvate/sim-3kbar/full_trajec/sasar_chpts/2v1a-MD_106.170ns/npt_pbc_490-500.xtc"},
+    "3kbar142.750ns": {"top": "2V1A_Unfold_Solvate/sim-3kbar/full_trajec/sasar_chpts/2v1a-MD_142.750ns/npt_200ns.pdb", "traj": "2V1A_Unfold_Solvate/sim-3kbar/full_trajec/sasar_chpts/2v1a-MD_142.750ns/npt_pbc_490-500.xtc"},
+    "3kbar200ns": {"top": "2V1A_Unfold_Solvate/sim-3kbar/full_trajec/sasar_chpts/2v1a-MD_200ns/npt_200ns.pdb", "traj": "2V1A_Unfold_Solvate/sim-3kbar/full_trajec/sasar_chpts/2v1a-MD_200ns/npt_pbc_490-500.xtc"}
 }
 
 # Angle windows to run (deg)
 ANGLE_WINDOWS = [
-#    ("tetra_100_120", 100.0, 120.0),
-#    ("icosa_50_70",    50.0,  70.0),
-#    ("ang_120_140",   120.0, 140.0),
+    ("tetra_100_120", 100.0, 120.0),
+    ("icosa_50_70",    50.0,  70.0),
+    ("ang_120_140",   120.0, 140.0),
     ("ang_150_170",   150.0, 170.0),
 ]
 
@@ -37,18 +37,19 @@ MAX_CUM_OFF_PS = 0
 MIN_ON_ISLAND_PS = 0  # Should be 10 -> 10 ps per frame
 ANGLE_RULE = "any"    # 'any' | 'count' | 'median'
 ANGLE_K    = 1        # used only if ANGLE_RULE == 'count'
+REGION = "bulk"
+ANG_BATCH = 2000
 
 SCRIPT = "water_residence_structured.py"  # path to your analysis script
-OUTDIR = "test"                 # where to put per-run outputs
+OUTDIR = "results_angles_bulk"                 # where to put per-run outputs
 JOBS   = 1                                # parallel jobs; set to 1 if you prefer serial
 
 # ====================
 
 def run_one(pressure_key, angle_key, lo, hi):
     cfg = PRESSURES[pressure_key]
-    out_prefix = f"{OUTDIR}/{pressure_key}_{angle_key}"
+    out_prefix = f"{OUTDIR}/{pressure_key}_{angle_key}_{REGION}"
     Path(OUTDIR).mkdir(parents=True, exist_ok=True)
-
     cmd = [
         "python", SCRIPT,
         "--top", cfg["top"],
@@ -69,7 +70,9 @@ def run_one(pressure_key, angle_key, lo, hi):
         "--q-mode", "wl",
         "--q-low-A", str(Q_LOW_A),
         "--q-high-A", str(Q_HIGH_A),
-        "--out-prefix", out_prefix
+        "--region", REGION,
+        "--out-prefix", out_prefix,
+        "--ang-batch", str(ANG_BATCH),
     ]
     print(">>", shlex.join(cmd))
     res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)

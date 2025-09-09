@@ -89,6 +89,8 @@ def parse_args():
                 help="Minimum ON island length (ps) to keep when chaining; shorter ON blips are ignored. Default 20.")
     p.add_argument("--region", choices=["shell", "bulk"], default="shell",
                 help="Which region to flag: shell (around cutoff) or bulk (=not around). Default: shell.")
+    p.add_argument("--ang-batch", type=int, default=2000,
+                help="Batch size for angle computation in bulk/shell (default 2000)")
     return p.parse_args()
 
 
@@ -240,14 +242,24 @@ def classify_frame_flags(
     angle_low: float,
     angle_high: float,
     angle_rule: str,
-    angle_k: int
+    angle_k: int,
+    region: str,
+    ang_batch: int
 ) -> Tuple[Dict[int, np.ndarray], float, List[int]]:
 
     waters = u.select_atoms(sel_water)
-    shell_sel = u.select_atoms(
-        f"(around {cutoff} {sel_protein}) and ({sel_water})",
-        updating=True
-    )
+    
+    if region == "shell":
+        region_sel = u.select_atoms(
+            f"(around {cutoff} {sel_protein}) and ({sel_water})",
+            updating=True
+        )
+    else:
+        # BULK = not around protein within cutoff
+        region_sel = u.select_atoms(
+            f"({sel_water}) and not around {cutoff} ({sel_protein})",
+            updating=True
+        )
 
     # global -> local index map for the selected water oxygens (build once)
     water_atoms = waters.atoms
@@ -277,7 +289,7 @@ def classify_frame_flags(
 
         # Build current shell lists once
         gi_list, li_list = [], []
-        for atom in shell_sel.atoms:               # O atoms per your sel_water
+        for atom in region_sel.atoms:               # O atoms per your sel_water
             gi = int(atom.index)                   # global
             li = g2l.get(gi)                       # local in waters.positions
             if li is not None:
@@ -289,10 +301,10 @@ def classify_frame_flags(
         qvals_for_log = []
 
 
-        if gi_list:
-            subPos = waters.positions[np.asarray(li_list, int)]  # (Nshell,3) Å
-            Pos    = waters.positions                             # (Nall,3) Å
-            BoxA3  = dims_to_gro3_A(box)                          # Å (GRO-3)
+        # if gi_list:
+        #     subPos = waters.positions[np.asarray(li_list, int)]  # (Nshell,3) Å
+        #     Pos    = waters.positions                             # (Nall,3) Å
+        #     BoxA3  = dims_to_gro3_A(box)                          # Å (GRO-3)
 
 
         if geom_mode == "q":
@@ -325,37 +337,68 @@ def classify_frame_flags(
         elif geom_mode == "angles":
             # Find neighbors once via WL; for each center, pick 4 nearest and compute 6 angles
             # Use the same neighbor finder as your q path so definitions match
+            li_arr = np.asarray(li_list, dtype=int)
+            gi_arr = np.asarray(gi_list, dtype=int)
+
             # nearNeighbs: boolean mask per center over Pos rows (Å within [q_low_A, q_high_A])
-            nearNeighbs = wl.nearneighbors(subPos, Pos, BoxA3, q_low_A, q_high_A).astype(bool)
+            subPos = waters.positions[np.asarray(li_list, int)]  # (Nshell,3) Å
+            Pos    = waters.positions                             # (Nall,3) Å
+            BoxA3  = dims_to_gro3_A(box)                          # Å (GRO-3)
+            B = max(1, ang_batch)
 
-            for (gi, li, apos, mask) in zip(gi_list, li_list, subPos, nearNeighbs):
-                # positions of neighbors reimaged around center
-                neighPos = wl.reimage(Pos[mask], apos, BoxA3)  # (M,3) Å
-                if neighPos.shape[0] < 4:
-                    continue
-                d = np.linalg.norm(neighPos - apos, axis=1)
-                nn_idx = np.argsort(d)[:4]
-                nn_pos = neighPos[nn_idx]                      # (4,3)
+            # nothing to do if no candidates this frame
+            if gi_arr.size == 0:
+                pass
 
-                angs_deg = _six_angles_for_center(apos, nn_pos, BoxA3)  # (6,)
-                if _angles_flag_from_six(angs_deg, angle_low, angle_high,
-                                        rule=angle_rule, k=angle_k):
-                    pass_keys.add(gi)
+            else:
+                # process centers in batches to keep memory bounded
+                for s in range(0, gi_arr.size, B):
+                    e = min(s + B, gi_arr.size)
+                    sub_idx = li_arr[s:e]             # local indices into Pos
+                    subPos  = Pos[sub_idx]            # (batch,3)
+                    # positions of neighbors reimaged around center
+
+                    # Fortran neighbor finder: boolean mask per center over Pos rows
+                    # neighbors within [q_low_A, q_high_A] Å
+                    nn_bool = wl.nearneighbors(subPos, Pos, BoxA3, q_low_A, q_high_A).astype(bool)
+
+                    # Iterate rows in the batch
+                    for r in range(e - s):
+                        mask = nn_bool[r]
+                        # need ≥ 4 neighbors to form 6 angles
+                        if np.count_nonzero(mask) < 4:
+                            continue
+
+                        apos    = subPos[r]                  # (3,)
+                        neigh   = Pos[mask]                  # (M,3)
+                        # reimage neighbors around center for correct angles/distances
+                        neighRI = wl.reimage(neigh, apos, BoxA3)   # (M,3)
+
+                        # choose the 4 nearest
+                        # (use squared distances to avoid sqrt)
+                        dv   = neighRI - apos
+                        d2   = np.einsum("ij,ij->i", dv, dv)
+                        nn4  = np.argsort(d2)[:4]
+                        nnpos = neighRI[nn4]                 # (4,3)
+
+                        # 6 angles (deg) from Fortran
+                        angMat  = wl.tetracosang(apos, nnpos, BoxA3)  # (4,4) symmetric, zero diag
+                        six_deg = angMat[np.triu_indices(4, k=1)].astype(float)  # (6,)
+
+                        # window rule
+                        if _angles_flag_from_six(six_deg, angle_low, angle_high, rule=angle_rule, k=angle_k):
+                            pass_keys.add(int(gi_arr[s + r]))
+
+                    # drop references promptly for GC
+                    del nn_bool
 
 
             # log percentiles every 10th sampled frame
             if sampled % 10 == 0:
-                if qvals_for_log:
-                    p = np.percentile(np.array(qvals_for_log, float), [5, 25, 50, 75, 95])
-                    logging.debug(
-                        f"frame {sampled:4d}: shell={len(current_keys):4d} "
-                        f"q%=[{p[0]:.2f},{p[1]:.2f},{p[2]:.2f},{p[3]:.2f},{p[4]:.2f}] "
-                        f"q_pass={len(pass_keys):4d}"
-                    )
-                else:
-                    logging.debug(
-                        f"frame {sampled:4d}: shell={len(current_keys):4d} q%=[none] q_pass=0"
-                    )
+                logging.debug(
+                    f"frame {sampled:4d}: region={region} candidates={gi_arr.size} "
+                    f"batch={B} pass={len(pass_keys)}"
+                )
         else:
             raise ValueError(f"Unknown geom_mode: {geom_mode}")
         # union of keys we must update this frame (all series kept same length)
@@ -479,7 +522,6 @@ def lifetimes_from_flags(
     return lifetimes
 
 
-
 def lifetimes_continuous_from_flags(flags: dict[int, np.ndarray], dt_ps: float) -> np.ndarray:
     """
     Continuous lifetimes from raw flags (no bridging).
@@ -594,7 +636,9 @@ def main():
         angle_low=args.angle_low,
         angle_high=args.angle_high,
         angle_rule=args.angle_rule,
-        angle_k=args.angle_k
+        angle_k=args.angle_k,
+        region=args.region,
+        ang_batch=args.ang_batch
     )
 
     logging.info(f"Computing lifetimes (intermittent_ps={args.intermittent_ps:.3f})...")
@@ -661,8 +705,8 @@ def main():
         fh.write(f"rcut_A             : {args.rcut:.3f}\n")
         fh.write(f"q_thresh           : {args.q_thresh:.3f}\n")
         fh.write(f"intermittent_ps    : {args.intermittent_ps:.3f}\n")
-        fh.write(f"max_cum_off_ps    : {args.max_cum_off_ps:.3f}\n")
-        fh.write(f"min_on_island_ps    : {args.min_on_island_ps:.3f}\n")
+        fh.write(f"max_cum_off_ps     : {args.max_cum_off_ps:.3f}\n")
+        fh.write(f"min_on_island_ps   : {args.min_on_island_ps:.3f}\n")
         fh.write(f"n_resid_series     : {n_series}\n")
         fh.write(f"n_intervals        : {n_intervals}\n")
         fh.write(f"mean_tau_ps        : {mean_tau_cont:.6f}\n")
@@ -672,6 +716,8 @@ def main():
         fh.write(f"median_tau_BS_ps   : {med_stat:.6f}\n")
         fh.write(f"median_tau_95CI_ps : [{med_lo:.6f}, {med_hi:.6f}]\n")
         fh.write(f"tau_corr_ps        : {tau_corr_ps:.6f}\n")
+        fh.write(f"region             : {args.region}\n")
+#        fh.write(f"ang-batch          : {args.ang_batch}\n")
 
     logging.info("Done.")
     logging.info(f"Mean continuous lifetime (ps): {mean_tau_cont:.3f}")
