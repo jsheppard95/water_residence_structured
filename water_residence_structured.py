@@ -83,11 +83,12 @@ def parse_args():
     p.add_argument("--max-bridged-gaps-per-run", type=int, default=None,
                 help="Max number of OFF gaps (<= intermittent_ps) allowed to be bridged inside one episode. "
                         "Default None = unlimited (subject to --max-cum-off-ps). 0 = continuous.")
-    p.add_argument("--max-cum-off-ps", type=float, default=100000000.0,
+    p.add_argument("--max-cum-off-ps", type=float, default=0.0,
                 help="Max cumulative bridged OFF time per episode (ps). Default large -> none.")
     p.add_argument("--min-on-island-ps", type=float, default=20.0,
                 help="Minimum ON island length (ps) to keep when chaining; shorter ON blips are ignored. Default 20.")
-
+    p.add_argument("--region", choices=["shell", "bulk"], default="shell",
+                help="Which region to flag: shell (around cutoff) or bulk (=not around). Default: shell.")
     return p.parse_args()
 
 
@@ -446,7 +447,7 @@ def lifetimes_from_flags(
 
             # if end, close the run
             if k >= n:
-                i = k
+                i = j
                 break
 
             # decide whether to bridge this OFF gap
@@ -478,44 +479,61 @@ def lifetimes_from_flags(
     return lifetimes
 
 
-def survival_function(flags: Dict[int, np.ndarray], tmax: int) -> np.ndarray:
+
+def lifetimes_continuous_from_flags(flags: dict[int, np.ndarray], dt_ps: float) -> np.ndarray:
     """
-    Properly normalized intermittent survival:
-      C(t) = sum_{i} sum_{t0} h_i(t0) h_i(t0 + t) / sum_{i} sum_{t0} h_i(t0)
-    where h_i are 0/1 flags (per frame). Returns C with C[0] == 1.
+    Continuous lifetimes from raw flags (no bridging).
+    Robust to arrays that start/end ON or are all OFF.
     """
+    all_runs = []
+    for arr in flags.values():
+        x = np.asarray(arr, dtype=np.uint8)
+        if x.size == 0 or x.max() == 0:
+            continue  # no ON
+
+        on = x == 1
+        # starts: ON where previous is OFF (or at index 0)
+        starts = np.flatnonzero(on & np.r_[True, ~on[:-1]])
+        # ends: ON where next is OFF (or at last index); use exclusive end index
+        ends   = np.flatnonzero(on & np.r_[~on[1:], True]) + 1
+
+        # lengths in frames (ends are exclusive)
+        lengths_fr = ends - starts
+        if lengths_fr.size:
+            all_runs.extend(lengths_fr * dt_ps)
+
+    return np.asarray(all_runs, float)
+
+
+def survival_from_starts(flags: dict[int, np.ndarray], tmax: int) -> np.ndarray:
     if not flags:
         return np.zeros(0, float)
-
-    # Ensure all arrays have equal length
-    Ls = {len(arr) for arr in flags.values()}
+    Ls = {len(a) for a in flags.values()}
     if len(Ls) != 1:
         raise ValueError("Flag arrays must all have same length")
     L = Ls.pop()
     tmax = min(tmax, L)
 
     C = np.zeros(tmax, dtype=float)
-    for lag in range(tmax):
-        num = 0  # numerator: h(t0) h(t0+lag)
-        den = 0  # denominator: h(t0)
-        # accumulate over molecules
-        for arr in flags.values():
-            # valid window for this lag
-            nwin = L - lag
-            if nwin <= 0:
-                continue
-            a0 = arr[:nwin].astype(np.uint8)
-            at = arr[lag:].astype(np.uint8)
-            den += int(a0.sum())
-            # elementwise AND -> count joint 1s
-            num += int((a0 & at).sum())
-        C[lag] = (num / den) if den > 0 else 0.0
-
-    # C[0] should be exactly 1.0 (up to integer arithmetic)
+    n_runs = 0
+    for arr in flags.values():
+        x = np.asarray(arr, dtype=np.uint8)
+        if x.size == 0:
+            continue
+        on = x == 1
+        starts = np.flatnonzero(on & np.r_[True, ~on[:-1]])
+        ends   = np.flatnonzero(on & np.r_[~on[1:], True]) + 1
+        for s, e in zip(starts, ends):
+            run_len = e - s
+            m = min(run_len, tmax)
+            C[:m] += 1.0
+            n_runs += 1
+    if n_runs > 0:
+        C /= float(n_runs)
     return C
 
 
-def survival_from_starts(flags: dict[int, np.ndarray], tmax: int) -> np.ndarray:
+def survival_from_startsOLD(flags: dict[int, np.ndarray], tmax: int) -> np.ndarray:
     """
     Start-conditioned survival:
       C[k] = (# of runs with length >= k+1) / (# of runs), for k = 0..tmax-1
@@ -580,12 +598,22 @@ def main():
     )
 
     logging.info(f"Computing lifetimes (intermittent_ps={args.intermittent_ps:.3f})...")
+    #cont = lifetimes_continuous_from_flags(flags, dt_ps)
+    #mean_cont = float(cont.mean()) if cont.size else 0.0
+
+    #C = survival_from_starts(flags, tmax=len(next(iter(flags.values()))))
+    #tau_from_C = float(C.sum() * dt_ps)
+
+    #print(f"[CHECK] mean_cont={mean_cont:.3f} ps, tau_from_C={tau_from_C:.3f} ps, C(0)={C[0]:.3f}")
+
     all_lifetimes = []
     per_res_counts = []
     for rid, arr in flags.items():
-        lifetimes = lifetimes_from_flags(arr, dt_ps, intermittent_ps=args.intermittent_ps, max_bridged_gaps_per_run=args.max_bridged_gaps_per_run, max_cum_off_ps=args.max_cum_off_ps, min_on_island_ps=args.min_on_island_ps)
-        all_lifetimes.extend(lifetimes)
-        per_res_counts.append(len(lifetimes))
+       lifetimes = lifetimes_from_flags(arr, dt_ps, intermittent_ps=args.intermittent_ps, max_bridged_gaps_per_run=args.max_bridged_gaps_per_run, max_cum_off_ps=args.max_cum_off_ps, min_on_island_ps=args.min_on_island_ps)
+       all_lifetimes.extend(lifetimes)
+       per_res_counts.append(len(lifetimes))
+
+    #all_lifetimes = lifetimes_continuous_from_flags(flags, dt_ps)
 
     mean_tau_cont = np.mean(all_lifetimes) if all_lifetimes else 0.0
     median_tau = np.median(all_lifetimes) if all_lifetimes else 0.0
@@ -609,13 +637,13 @@ def main():
     logging.info("Computing survival function and correlation integral...")
  
     #C = survival_function(flags, args.tmax_lag)
-    C = survival_from_starts(flags, tmax=args.tmax_lag or len(next(iter(flags.values()))))
+    C = survival_from_starts(flags, tmax=args.tmax_lag) #or len(next(iter(flags.values()))))
     tau_corr_ps = float(np.sum(C) * dt_ps)   # integrates to mean run length
-    #plt.plot(C)
-    #plt.xlabel("time (ps)")
-    #plt.ylabel("C(t), Tetrahedral Water in Solvation Shell")
-    #plt.show()
-    #input("Press Enter")
+    # #plt.plot(C)
+    # #plt.xlabel("time (ps)")
+    # #plt.ylabel("C(t), Tetrahedral Water in Solvation Shell")
+    # #plt.show()
+    # #input("Press Enter")
 
     # Save outputs
     np.savetxt(f"{args.out_prefix}_lifetimes.csv", np.array(all_lifetimes, dtype=float), delimiter=",")
