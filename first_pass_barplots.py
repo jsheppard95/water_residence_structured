@@ -46,36 +46,48 @@ SYSTEM_ORDER_HYP = [
     "3 kbar0.030ns", "1 bar"
 ]
 
-def prettify_system_from_filename(fname: str) -> str:
-    """Derive system name from a summary/csv 'file' field or stem.
-
-    Rules:
-      - remove trailing '_summary.txt' or similar
-      - remove trailing angle tokens like '_100_120' or '_100-120'
-      - drop geometry tokens: '_ang', '_tetra', '_icosa'
-      - normalize '1bar'->'1 bar', '3kbar'->'3 kbar'
-      - keep ns tokens attached to kbar (e.g., '3 kbar200ns') if present
+def normalize_angle_key(s: str) -> str:
     """
-    s = fname
-    s = s.replace("_summary.txt", "").replace("_summary", "")
-    s = re.sub(r'(_ang|_tetra|_icosa)', '', s)   # drop geometry tags
-    s = re.sub(r'[_-]\d{2,3}[_-]\d{2,3}$', '', s)  # drop trailing angle tokens
+    Convert tokens (e.g., 'tetra_100_120', '100_120', '100-120', 'Icosa (50–70°)')
+    into canonical 'A-B' with a hyphen.
+    """
+    nums = re.findall(r'\d{2,3}', str(s))
+    if len(nums) >= 2:
+        return f"{int(nums[0])}-{int(nums[1])}"
+    return str(s).strip()
+
+def prettify_system_from_filename(fname: str) -> str:
+    s = str(fname)
+    # Strip common suffixes
+    s = re.sub(r'(?:_summary(?:\.txt)?|_flags\.npz|_lifetimes\.csv|_bulk_firstpass_episode\.csv)$', '', s)
+    # Remove geometry/region tokens anywhere
+    s = re.sub(r'(_?(ang|tetra|icosa|bulk|shell))', '', s, flags=re.IGNORECASE)
+    # Drop trailing angle tokens
+    s = re.sub(r'[_-]\d{2,3}[_-]\d{2,3}$', '', s)
+    # Normalize pressure
     s = s.replace("1bar", "1 bar").replace("3kbar", "3 kbar")
-    s = re.sub(r'[_\\-]+', ' ', s).strip()
+    # Collapse underscores/dashes
+    s = re.sub(r'[_\-]+', ' ', s).strip()
+    s = re.sub(r'\s+', ' ', s)
     return s
 
 
-def load_firstpass(base: Path, mode_filter: str | None, eps_filter: float | None) -> pd.DataFrame:
+##################################
+# HACK
+# CHANGE region_filter: str | None = "shell" between "shell" and "bulk" as needed
+##################################
+def load_firstpass(base: Path, mode_filter: str | None, eps_filter: float | None,
+                   region_filter: str | None = "shell") -> pd.DataFrame:
     rows = []
     for csv_path in base.glob("*_firstpass_*.csv"):
         try:
             df = pd.read_csv(csv_path)
         except Exception:
             continue
-        if df.empty: 
+        if df.empty:
             continue
-        # Add filename-derived columns
-        # Prefer parsing system from the original summary filename stored in 'file' column if present
+
+        # Derive system from CSV 'file' column if present; else from filename stem
         if "file" in df.columns and isinstance(df.loc[0, "file"], str):
             sysname = prettify_system_from_filename(df.loc[0, "file"])
         else:
@@ -83,54 +95,86 @@ def load_firstpass(base: Path, mode_filter: str | None, eps_filter: float | None
         df["system"] = sysname
         df["file_path"] = str(csv_path)
 
-        # filters
+        # Infer region from filename if column missing
+        if "region" not in df.columns:
+            low = csv_path.name.lower()
+            if "bulk" in low:
+                df["region"] = "bulk"
+            elif "shell" in low:
+                df["region"] = "shell"
+            else:
+                df["region"] = "unknown"
+
+        # Optional filters
         if mode_filter is not None and "mode" in df.columns:
             df = df[df["mode"] == mode_filter]
         if eps_filter is not None and "epsilon_ps" in df.columns:
             df = df[np.isclose(df["epsilon_ps"], eps_filter)]
+        if region_filter is not None and "region" in df.columns:
+            df = df[df["region"].str.lower() == region_filter.lower()]
+
         if df.empty:
             continue
+
         rows.append(df)
+
     if not rows:
-        return pd.DataFrame(columns=["system","angle","mode","epsilon_ps","N","mean_ps","mean_95lo_ps","mean_95hi_ps"])
+        return pd.DataFrame(columns=["system","angle","angle_norm","mode","epsilon_ps","N",
+                                     "mean_ps","mean_95lo_ps","mean_95hi_ps"])
     out = pd.concat(rows, ignore_index=True)
-    # Clean angle labels/order
+
+    # Normalize system & angle
+    out["system"] = out["system"].astype(str).str.strip().str.replace(r"\s+", " ", regex=True)
     out["angle"] = out["angle"].astype(str)
-    out["angle_label"] = out["angle"].map(ANGLE_LABELS).fillna(out["angle"])
+    out["angle_norm"] = out["angle"].map(normalize_angle_key)
+
+    # Deduplicate: keep last occurrence per (system, angle_norm)
+    # (If you truly have multiple entries per pair with different seeds, consider averaging instead.)
+    out = (out
+           .sort_values(["system", "angle_norm", "file_path"])
+           .drop_duplicates(subset=["system", "angle_norm"], keep="last"))
+
+    # Human-readable label for plotting
+    out["angle_label"] = out["angle_norm"].map(ANGLE_LABELS).fillna(out["angle_norm"])
     return out
 
+
 def plot_by_system(df: pd.DataFrame, systems_order: list[str], mode: str, outdir: Path, dpi=200):
-    # Keep systems that exist
     systems = [s for s in systems_order if s in df["system"].unique()]
     if not systems:
         systems = sorted(df["system"].unique())
-    angles = [a for a in ANGLE_ORDER if a in df["angle"].unique()]
+
+    angles = [a for a in ANGLE_ORDER if a in df["angle_norm"].unique()]
     if not angles:
-        angles = sorted(df["angle"].unique())
+        angles = sorted(df["angle_norm"].unique())
 
-    # positions
     x = np.arange(len(systems))
-    width = min(0.18, 0.7/ max(1,len(angles)))  # bar width per group
+    width = min(0.18, 0.7 / max(1, len(angles)))
 
-    fig, ax = plt.subplots(figsize=(max(10, 1.2*len(systems)), 6))
+    fig, ax = plt.subplots(figsize=(max(10, 1.2 * len(systems)), 6))
 
     for i, ang in enumerate(angles):
-        sub = df[df["angle"] == ang]
-        means = []
-        err_lo = []
-        err_hi = []
+        sub = df[df["angle_norm"] == ang]
+        means, err_lo, err_hi = [], [], []
         for s in systems:
             row = sub[sub["system"] == s]
             if row.empty:
                 means.append(np.nan); err_lo.append(0); err_hi.append(0)
             else:
-                m = float(row["mean_ps"].values[0])
+                m  = float(row["mean_ps"].values[0])
                 lo = float(row["mean_95lo_ps"].values[0])
                 hi = float(row["mean_95hi_ps"].values[0])
                 means.append(m); err_lo.append(m - lo); err_hi.append(hi - m)
+
         means = np.array(means, float)
         err = np.vstack([err_lo, err_hi])
-        ax.bar(x + (i - (len(angles)-1)/2)*width, means, width=width, label=ANGLE_LABELS.get(ang, ang), yerr=err, capsize=3)
+
+        ax.bar(
+            x + (i - (len(angles)-1)/2)*width,
+            means, width=width,
+            label=ANGLE_LABELS.get(ang, ang),
+            yerr=err, capsize=3
+        )
 
     ax.set_xticks(x)
     ax.set_xticklabels(systems, rotation=45, ha="right")
@@ -144,48 +188,61 @@ def plot_by_system(df: pd.DataFrame, systems_order: list[str], mode: str, outdir
     plt.close(fig)
     print(f"Wrote {out}")
 
+
 def plot_by_geometry(df: pd.DataFrame, systems_order: list[str], mode: str, outdir: Path, dpi=200):
     systems = [s for s in systems_order if s in df["system"].unique()]
     if not systems:
         systems = sorted(df["system"].unique())
-    angles = [a for a in ANGLE_ORDER if a in df["angle"].unique()]
+
+    angles = [a for a in ANGLE_ORDER if a in df["angle_norm"].unique()]
     if not angles:
-        angles = sorted(df["angle"].unique())
+        angles = sorted(df["angle_norm"].unique())
 
     x = np.arange(len(angles))
-    width = min(0.18, 0.7/ max(1,len(systems)))
+    width = min(0.18, 0.7 / max(1, len(systems)))
 
-    fig, ax = plt.subplots(figsize=(max(8, 1.0*len(angles)), 6))
+    fig, ax = plt.subplots(figsize=(max(8, 1.0 * len(angles)), 6))
 
     for i, sys in enumerate(systems):
         sub = df[df["system"] == sys]
-        means = []
-        err_lo = []
-        err_hi = []
+        means, err_lo, err_hi = [], [], []
         for ang in angles:
-            row = sub[sub["angle"] == ang]
+            row = sub[sub["angle_norm"] == ang]
             if row.empty:
                 means.append(np.nan); err_lo.append(0); err_hi.append(0)
             else:
-                m = float(row["mean_ps"].values[0])
+                m  = float(row["mean_ps"].values[0])
                 lo = float(row["mean_95lo_ps"].values[0])
                 hi = float(row["mean_95hi_ps"].values[0])
                 means.append(m); err_lo.append(m - lo); err_hi.append(hi - m)
+
         means = np.array(means, float)
         err = np.vstack([err_lo, err_hi])
-        ax.bar(x + (i - (len(systems)-1)/2)*width, means, width=width, label=sys, yerr=err, capsize=3)
+
+        # One bar per system → one legend entry per system (no duplicates)
+        ax.bar(
+            x + (i - (len(systems)-1)/2)*width,
+            means, width=width,
+            label=sys,
+            yerr=err, capsize=3
+        )
 
     ax.set_xticks(x)
     ax.set_xticklabels([ANGLE_LABELS.get(a, a) for a in angles], rotation=0, ha="center")
     ax.set_ylabel("First-passage RT (ps)")
     ax.set_title(f"First-passage vs Geometry (mode={mode})")
     ax.grid(True, axis="y", alpha=0.3)
-    ax.legend(title="System", bbox_to_anchor=(1.02, 1), loc="upper left")
+    # Deduplicate legend labels just in case
+    handles, labels = ax.get_legend_handles_labels()
+    uniq = dict(zip(labels, handles))
+    ax.legend(uniq.values(), uniq.keys(), title="System", bbox_to_anchor=(1.02, 1), loc="upper left")
+
     fig.tight_layout()
     out = outdir / f"firstpass_by_geometry_mode-{mode}.png"
     fig.savefig(out, dpi=dpi)
     plt.close(fig)
     print(f"Wrote {out}")
+
 
 def main():
     ap = argparse.ArgumentParser(description="Grouped bar charts for first-passage RTs")
@@ -206,6 +263,7 @@ def main():
             continue
         # collapse duplicates if any (e.g., multiple runs wrote the same prefix)
         df = df.sort_values("file").drop_duplicates(subset=["system","angle","mode","epsilon_ps"], keep="last")
+        print(df[["system","angle","angle_norm"]].drop_duplicates().sort_values(["system","angle_norm"]).to_string(index=False))
 
         plot_by_system(df, SYSTEM_ORDER_HYP, mode, outdir, dpi=args.dpi)
         plot_by_geometry(df, SYSTEM_ORDER_HYP, mode, outdir, dpi=args.dpi)

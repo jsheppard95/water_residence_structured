@@ -99,6 +99,29 @@ def setup_logging(verbose: bool):
     logging.basicConfig(level=lvl, format="%(asctime)s | %(levelname)s | %(message)s")
 
 
+def run_lengths_in_frames(arr: np.ndarray) -> np.ndarray:
+    """Return an array of run lengths (in frames) for arr (bool/0-1), no bridging."""
+    x = np.asarray(arr, dtype=np.uint8)
+    if x.size == 0 or x.max() == 0:
+        return np.empty(0, dtype=np.int32)
+    on = x == 1
+    starts = np.flatnonzero(on & np.r_[True, ~on[:-1]])
+    ends   = np.flatnonzero(on & np.r_[~on[1:], True]) + 1  # exclusive
+    return (ends - starts).astype(np.int32)
+
+def lifetimes_continuous_all(flags: dict[int, np.ndarray], dt_ps: float) -> np.ndarray:
+    """Concatenate lifetimes (ps) for all molecules, no bridging."""
+    chunks = []
+    for arr in flags.values():
+        L = run_lengths_in_frames(arr)
+        if L.size:
+            chunks.append(L)
+    if not chunks:
+        return np.empty(0, float)
+    Lall = np.concatenate(chunks, axis=0)
+    return Lall.astype(float) * dt_ps
+
+
 def _angles_flag_from_six(angles_deg: np.ndarray,
                           lo: float, hi: float,
                           rule: str = "any", k: int = 1) -> bool:
@@ -351,47 +374,50 @@ def classify_frame_flags(
                 pass
 
             else:
-                # process centers in batches to keep memory bounded
-                for s in range(0, gi_arr.size, B):
-                    e = min(s + B, gi_arr.size)
-                    sub_idx = li_arr[s:e]             # local indices into Pos
-                    subPos  = Pos[sub_idx]            # (batch,3)
-                    # positions of neighbors reimaged around center
+                try:
+                    # process centers in batches to keep memory bounded
+                    for s in range(0, gi_arr.size, B):
+                        e = min(s + B, gi_arr.size)
+                        sub_idx = li_arr[s:e]             # local indices into Pos
+                        subPos  = Pos[sub_idx]            # (batch,3)
+                        # positions of neighbors reimaged around center
 
-                    # Fortran neighbor finder: boolean mask per center over Pos rows
-                    # neighbors within [q_low_A, q_high_A] Å
-                    nn_bool = wl.nearneighbors(subPos, Pos, BoxA3, q_low_A, q_high_A).astype(bool)
+                        # Fortran neighbor finder: boolean mask per center over Pos rows
+                        # neighbors within [q_low_A, q_high_A] Å
+                        nn_bool = wl.nearneighbors(subPos, Pos, BoxA3, q_low_A, q_high_A).astype(bool)
 
-                    # Iterate rows in the batch
-                    for r in range(e - s):
-                        mask = nn_bool[r]
-                        # need ≥ 4 neighbors to form 6 angles
-                        if np.count_nonzero(mask) < 4:
-                            continue
+                        # Iterate rows in the batch
+                        for r in range(e - s):
+                            mask = nn_bool[r]
+                            # need ≥ 4 neighbors to form 6 angles
+                            if np.count_nonzero(mask) < 4:
+                                continue
 
-                        apos    = subPos[r]                  # (3,)
-                        neigh   = Pos[mask]                  # (M,3)
-                        # reimage neighbors around center for correct angles/distances
-                        neighRI = wl.reimage(neigh, apos, BoxA3)   # (M,3)
+                            apos    = subPos[r]                  # (3,)
+                            neigh   = Pos[mask]                  # (M,3)
+                            # reimage neighbors around center for correct angles/distances
+                            neighRI = wl.reimage(neigh, apos, BoxA3)   # (M,3)
 
-                        # choose the 4 nearest
-                        # (use squared distances to avoid sqrt)
-                        dv   = neighRI - apos
-                        d2   = np.einsum("ij,ij->i", dv, dv)
-                        nn4  = np.argsort(d2)[:4]
-                        nnpos = neighRI[nn4]                 # (4,3)
+                            # choose the 4 nearest
+                            # (use squared distances to avoid sqrt)
+                            dv   = neighRI - apos
+                            d2   = np.einsum("ij,ij->i", dv, dv)
+                            nn4  = np.argsort(d2)[:4]
+                            nnpos = neighRI[nn4]                 # (4,3)
 
-                        # 6 angles (deg) from Fortran
-                        angMat  = wl.tetracosang(apos, nnpos, BoxA3)  # (4,4) symmetric, zero diag
-                        six_deg = angMat[np.triu_indices(4, k=1)].astype(float)  # (6,)
+                            # 6 angles (deg) from Fortran
+                            angMat  = wl.tetracosang(apos, nnpos, BoxA3)  # (4,4) symmetric, zero diag
+                            six_deg = angMat[np.triu_indices(4, k=1)].astype(float)  # (6,)
 
-                        # window rule
-                        if _angles_flag_from_six(six_deg, angle_low, angle_high, rule=angle_rule, k=angle_k):
-                            pass_keys.add(int(gi_arr[s + r]))
+                            # window rule
+                            if _angles_flag_from_six(six_deg, angle_low, angle_high, rule=angle_rule, k=angle_k):
+                                pass_keys.add(int(gi_arr[s + r]))
 
                     # drop references promptly for GC
                     del nn_bool
-
+                except Exception as e:
+                    logging.exception(f"Angle batch failed at frame {sampled} with {li_arr.size} candidates (batch={B})")
+                    raise
 
             # log percentiles every 10th sampled frame
             if sampled % 10 == 0:
@@ -547,6 +573,64 @@ def lifetimes_continuous_from_flags(flags: dict[int, np.ndarray], dt_ps: float) 
     return np.asarray(all_runs, float)
 
 
+def run_lengths_in_frames(arr: np.ndarray) -> np.ndarray:
+    x = np.asarray(arr, dtype=np.uint8)
+    if x.size == 0 or x.max() == 0:
+        return np.empty(0, dtype=np.int32)
+    on = x == 1
+    starts = np.flatnonzero(on & np.r_[True, ~on[:-1]])
+    ends   = np.flatnonzero(on & np.r_[~on[1:], True]) + 1   # exclusive
+    return (ends - starts).astype(np.int32)
+
+def lifetimes_continuous_two_pass(flags: dict[int, np.ndarray], dt_ps: float,
+                                  keep_array: bool = True):
+    """
+    Returns: lifetimes_ps (np.ndarray or None),
+             C (start-conditioned survival, np.ndarray), tau_corr_ps (float)
+    """
+    # Pass 1: count runs and max length
+    total_runs = 0
+    max_len = 0
+    for arr in flags.values():
+        L = run_lengths_in_frames(arr)
+        total_runs += int(L.size)
+        if L.size:
+            m = int(L.max())
+            if m > max_len: max_len = m
+
+    if total_runs == 0:
+        return (np.empty(0,float) if keep_array else None,
+                np.zeros(0,float), 0.0)
+
+    # Survival from lengths via histogram (no need to store all lifetimes for C)
+    hist = np.zeros(max_len + 1, dtype=np.int64)
+    # Optional: allocate final lifetimes array once
+    lifetimes_ps = (np.empty(total_runs, dtype=float) if keep_array else None)
+
+    # Pass 2: fill histogram (and lifetimes array if requested)
+    pos = 0
+    for arr in flags.values():
+        L = run_lengths_in_frames(arr)  # int frames
+        if L.size == 0: continue
+        # update histogram
+        binc = np.bincount(L, minlength=hist.size)
+        hist[:binc.size] += binc
+        # optionally store lifetimes
+        if keep_array:
+            n = L.size
+            lifetimes_ps[pos:pos+n] = L.astype(float) * dt_ps
+            pos += n
+
+    # Build start-conditioned survival C[k] = P(L >= k+1)
+    # tail[k] = count of lengths >= k
+    tail = np.cumsum(hist[::-1])[::-1]
+    # C for k = 1..max_len  → index shift by 1
+    C = (tail[1:max_len+1] / float(total_runs)).astype(float)
+    tau_corr_ps = float(C.sum() * dt_ps)
+
+    return lifetimes_ps, C, tau_corr_ps
+
+
 def survival_from_starts(flags: dict[int, np.ndarray], tmax: int) -> np.ndarray:
     if not flags:
         return np.zeros(0, float)
@@ -573,6 +657,26 @@ def survival_from_starts(flags: dict[int, np.ndarray], tmax: int) -> np.ndarray:
     if n_runs > 0:
         C /= float(n_runs)
     return C
+
+
+def survival_from_lengths(lengths_frames: np.ndarray, tmax: int | None = None) -> np.ndarray:
+    """
+    Start-conditioned survival C[k] = P(L >= k+1) from integer lengths (frames).
+    """
+    if lengths_frames.size == 0:
+        return np.zeros(0, float)
+    L = lengths_frames
+    K = int(L.max())
+    if tmax is not None:
+        K = min(K, int(tmax))
+    # histogram of lengths
+    counts = np.bincount(L, minlength=K+1)  # index = length
+    # tail sum for k = 1..K  (we want >= k)
+    tail = np.cumsum(counts[::-1])[::-1]
+    # C[k-1] = tail[k] / total, for k=1..K
+    C = tail[1:K+1] / float(L.size)
+    return C
+
 
 
 def survival_from_startsOLD(flags: dict[int, np.ndarray], tmax: int) -> np.ndarray:
@@ -642,25 +746,34 @@ def main():
     )
 
     logging.info(f"Computing lifetimes (intermittent_ps={args.intermittent_ps:.3f})...")
-    #cont = lifetimes_continuous_from_flags(flags, dt_ps)
-    #mean_cont = float(cont.mean()) if cont.size else 0.0
 
-    #C = survival_from_starts(flags, tmax=len(next(iter(flags.values()))))
-    #tau_from_C = float(C.sum() * dt_ps)
-
-    #print(f"[CHECK] mean_cont={mean_cont:.3f} ps, tau_from_C={tau_from_C:.3f} ps, C(0)={C[0]:.3f}")
-
-    all_lifetimes = []
+#    all_lifetimes = []
     per_res_counts = []
-    for rid, arr in flags.items():
-       lifetimes = lifetimes_from_flags(arr, dt_ps, intermittent_ps=args.intermittent_ps, max_bridged_gaps_per_run=args.max_bridged_gaps_per_run, max_cum_off_ps=args.max_cum_off_ps, min_on_island_ps=args.min_on_island_ps)
-       all_lifetimes.extend(lifetimes)
-       per_res_counts.append(len(lifetimes))
+#    for rid, arr in flags.items():
+#       lifetimes = lifetimes_from_flags(arr, dt_ps, intermittent_ps=args.intermittent_ps, max_bridged_gaps_per_run=args.max_bridged_gaps_per_run, max_cum_off_ps=args.max_cum_off_ps, min_on_island_ps=args.min_on_island_ps)
+#       all_lifetimes.extend(lifetimes)
+#       per_res_counts.append(len(lifetimes))
 
-    #all_lifetimes = lifetimes_continuous_from_flags(flags, dt_ps)
+    if args.intermittent_ps == 0.0 and args.max_cum_off_ps == 0.0 and args.min_on_island_ps == 0.0:
+        # FAST PATH: exact continuous RT, vectorized
+        #all_lifetimes = lifetimes_continuous_all(flags, dt_ps)
+        all_lifetimes, C, tau_corr_ps = lifetimes_continuous_two_pass(flags, dt_ps, keep_array=True)
+        mean_tau_cont = float(all_lifetimes.mean()) if all_lifetimes.size else 0.0
+    else:
+        # fall back to your bridged logic
+        lifetimes_list = []
+        for arr in flags.values():
+            lifetimes_list.extend(
+                lifetimes_from_flags(arr, dt_ps,
+                                    intermittent_ps=args.intermittent_ps,
+                                    max_bridged_gaps_per_run=args.max_bridged_gaps_per_run,
+                                    max_cum_off_ps=args.max_cum_off_ps,
+                                    min_on_island_ps=args.min_on_island_ps)
+            )
+        all_lifetimes = np.asarray(lifetimes_list, float)
+        mean_tau_cont = np.mean(all_lifetimes) if np.any(all_lifetimes) else 0.0
 
-    mean_tau_cont = np.mean(all_lifetimes) if all_lifetimes else 0.0
-    median_tau = np.median(all_lifetimes) if all_lifetimes else 0.0
+    median_tau = np.median(all_lifetimes) if np.any(all_lifetimes) else 0.0
     n_intervals = len(all_lifetimes)
     n_series = len(flags)
 
@@ -681,8 +794,14 @@ def main():
     logging.info("Computing survival function and correlation integral...")
  
     #C = survival_function(flags, args.tmax_lag)
-    C = survival_from_starts(flags, tmax=args.tmax_lag) #or len(next(iter(flags.values()))))
-    tau_corr_ps = float(np.sum(C) * dt_ps)   # integrates to mean run length
+    #C = survival_from_starts(flags, tmax=args.tmax_lag) #or len(next(iter(flags.values()))))
+    #tau_corr_ps = float(np.sum(C) * dt_ps)   # integrates to mean run length
+    
+    # after computing all_lifetimes in ps
+    #L_frames = np.rint(all_lifetimes / dt_ps).astype(int)
+    #C = survival_from_lengths(L_frames, tmax=None)
+    #tau_corr_ps = float(C.sum() * dt_ps)  # equals mean(all_lifetimes)
+    
     # #plt.plot(C)
     # #plt.xlabel("time (ps)")
     # #plt.ylabel("C(t), Tetrahedral Water in Solvation Shell")
@@ -690,7 +809,7 @@ def main():
     # #input("Press Enter")
 
     # Save outputs
-    np.savetxt(f"{args.out_prefix}_lifetimes.csv", np.array(all_lifetimes, dtype=float), delimiter=",")
+    np.save(f"{args.out_prefix}_lifetimes.npy", np.array(all_lifetimes, dtype=float))
     np.save(f"{args.out_prefix}_survival.npy", C)
     np.savez_compressed(f"{args.out_prefix}_flags.npz", **{f"rid_{rid}": arr for rid, arr in flags.items()})
 
@@ -717,13 +836,13 @@ def main():
         fh.write(f"median_tau_95CI_ps : [{med_lo:.6f}, {med_hi:.6f}]\n")
         fh.write(f"tau_corr_ps        : {tau_corr_ps:.6f}\n")
         fh.write(f"region             : {args.region}\n")
-#        fh.write(f"ang-batch          : {args.ang_batch}\n")
+        fh.write(f"ang-batch          : {args.ang_batch}\n")
 
     logging.info("Done.")
     logging.info(f"Mean continuous lifetime (ps): {mean_tau_cont:.3f}")
     logging.info(f"Median continuous lifetime (ps): {median_tau:.3f}")
     logging.info(f"Correlation-integral lifetime (ps): {tau_corr_ps:.3f}")
-    logging.info(f"Wrote: {args.out_prefix}_lifetimes.csv, {args.out_prefix}_survival.npy, "
+    logging.info(f"Wrote: {args.out_prefix}_lifetimes.npy, {args.out_prefix}_survival.npy, "
                  f"{args.out_prefix}_flags.npz, {args.out_prefix}_summary.txt")
 
 
