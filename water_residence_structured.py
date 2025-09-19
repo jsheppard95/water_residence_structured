@@ -28,7 +28,7 @@ Notes
 import argparse
 import logging
 from typing import Dict, Tuple, List
-
+import csv
 import numpy as np
 import MDAnalysis as mda
 import math
@@ -91,6 +91,14 @@ def parse_args():
                 help="Which region to flag: shell (around cutoff) or bulk (=not around). Default: shell.")
     p.add_argument("--ang-batch", type=int, default=2000,
                 help="Batch size for angle computation in bulk/shell (default 2000)")
+    p.add_argument("--by-residue", action="store_true",
+                help="Compute per-residue residence times (compares all residues).")
+    p.add_argument("--res-filter", default=None,
+                help="Optional MDAnalysis selection to restrict residues (e.g. 'name VAL' or 'resid 7 14'). "
+                        "Applied within --sel-protein.")
+    p.add_argument("--per-res-out", default="rt_struct_perres",
+                help="Output prefix for per-residue tables (default: rt_struct_perres)")
+
     return p.parse_args()
 
 
@@ -322,13 +330,6 @@ def classify_frame_flags(
 
         pass_keys = set()
         qvals_for_log = []
-
-
-        # if gi_list:
-        #     subPos = waters.positions[np.asarray(li_list, int)]  # (Nshell,3) Å
-        #     Pos    = waters.positions                             # (Nall,3) Å
-        #     BoxA3  = dims_to_gro3_A(box)                          # Å (GRO-3)
-
 
         if geom_mode == "q":
             # === CHOOSE ONE MODE ===
@@ -631,6 +632,213 @@ def lifetimes_continuous_two_pass(flags: dict[int, np.ndarray], dt_ps: float,
     return lifetimes_ps, C, tau_corr_ps
 
 
+def _pairs_to_wloc_indices(pairs) -> np.ndarray:
+    p = np.asarray(pairs)
+    if p.ndim == 2 and p.shape[1] == 2:
+        # standard case: columns [i_ref, j_conf]
+        return np.unique(p[:, 1].astype(int))
+    elif p.ndim == 1:
+        # degenerate case: reference is a single point → returns j_conf only
+        return np.unique(p.astype(int))
+    else:
+        return np.empty(0, dtype=int)
+
+
+def classify_frame_flags_per_res(
+    u: mda.Universe,
+    sel_protein: str,
+    sel_water: str,
+    cutoff: float,
+    rcut: float,
+    q_thresh: float,
+    stride: int,
+    geom_mode: str,
+    q_mode: str,
+    q_low_A: float,
+    q_high_A: float,
+    angle_low: float,
+    angle_high: float,
+    angle_rule: str,
+    angle_k: int,
+    region: str,
+    ang_batch: int,
+    res_filter: str | None = None
+) -> Tuple[Dict[int, Dict[int, np.ndarray]], float, List[int], List[int]]:
+    """
+    Returns:
+      flags_by_res: {resindex: {water_global_index: bool[np_frames]}}
+      dt_ps:        frame spacing (ps)
+      frame_indices: absolute trajectory frame indices sampled
+      resindices:   list of protein residue indices used
+    Notes:
+      - Proximity is residue-centric: water O within cutoff of *that residue's atoms*.
+      - Geometry is computed once per frame for all shell waters; then intersected per residue.
+      - 'region'=='shell' or 'bulk' behaves as in your global version:
+        * if 'shell': candidate waters = around whole protein; per-res subsets are
+          the ones also within cutoff of that residue.
+        * if 'bulk' : candidate waters = not around whole protein (typical use here is per-res shell; bulk per-res is uncommon but supported with the same logic by proximity to residue and 'bulk' global mask).
+    """
+    protein_all = u.select_atoms(sel_protein)
+    if res_filter:
+        # filter residue list without breaking chain topology
+        prot_residues = protein_all.select_atoms(res_filter).residues
+    else:
+        prot_residues = protein_all.residues
+
+    waters = u.select_atoms(sel_water)
+    water_atoms = waters.atoms
+    g2l = {int(g): i for i, g in enumerate(water_atoms.indices)}  # global->local map for waters
+
+    # dt estimate
+    times = np.asarray([ts.time for ts in u.trajectory[::stride]], float)
+    dt_ps = float(np.median(np.diff(times))) if times.size >= 2 else float(getattr(u.trajectory, "dt", 1.0))
+
+    # Pre-allocate per-res containers
+    flags_by_res: Dict[int, Dict[int, List[bool]]] = {int(r.resindex): {} for r in prot_residues}
+    frame_indices: List[int] = []
+    resindices = [int(r.resindex) for r in prot_residues]
+
+    # region masks (global)
+    if region == "shell":
+        region_sel = u.select_atoms(f"(around {cutoff} {sel_protein}) and ({sel_water})", updating=True)
+    else:
+        region_sel = u.select_atoms(f"({sel_water}) and not around {cutoff} ({sel_protein})", updating=True)
+
+    # Iterate frames
+    u.trajectory[0]
+    sampled = 0
+    for abs_fi, ts in enumerate(u.trajectory):
+        if abs_fi % stride != 0:
+            continue
+        sampled += 1
+        frame_indices.append(abs_fi)
+        box6 = ts.dimensions.copy()
+        BoxA3 = dims_to_gro3_A(box6)
+
+        # ---- (1) GLOBAL CANDIDATES THIS FRAME (by region) ----
+        gi_list, li_list = [], []
+        for atom in region_sel.atoms:
+            gi = int(atom.index)
+            li = g2l.get(gi)
+            if li is not None:
+                gi_list.append(gi)
+                li_list.append(li)
+
+        # nothing to do this frame
+        if not gi_list:
+            # extend existing per-res dicts with False for all known keys
+            for rid, rd in flags_by_res.items():
+                # for keys already seen in this residue, append False
+                for gi in rd.keys():
+                    rd[gi].append(False)
+            continue
+
+        gi_arr = np.asarray(gi_list, dtype=int)
+        li_arr = np.asarray(li_list, dtype=int)
+
+        # ---- (2) GEOMETRY EVAL ONCE FOR ALL CANDIDATES ----
+        pass_global: set[int] = set()
+
+        if geom_mode == "q":
+            if q_mode == "wl":
+                subPos = waters.positions[li_arr]   # (Nshell,3)
+                Pos    = waters.positions
+                qVals  = wp.getOrderParamqFourO(subPos, Pos, BoxA3, lowCut=q_low_A, highCut=q_high_A)
+                for gi, qv in zip(gi_arr, qVals):
+                    qf = float(qv)
+                    if not math.isnan(qf) and qf >= q_thresh:
+                        pass_global.add(int(gi))
+            elif q_mode == "python":
+                for gi, li in zip(gi_arr, li_arr):
+                    qval, cnt = tetrahedral_q_for_one(int(li), waters.positions, box6, rcut)
+                    if cnt >= 4 and not math.isnan(float(qval)) and qval >= q_thresh:
+                        pass_global.add(int(gi))
+            else:
+                raise ValueError(f"Unknown q_mode: {q_mode}")
+
+        elif geom_mode == "angles":
+            Pos = waters.positions
+            B = max(1, ang_batch)
+            for s in range(0, gi_arr.size, B):
+                e = min(s + B, gi_arr.size)
+                sub_idx = li_arr[s:e]
+                centers = Pos[sub_idx]
+                nn_bool = wl.nearneighbors(centers, Pos, BoxA3, q_low_A, q_high_A).astype(bool)
+                for r in range(e - s):
+                    mask = nn_bool[r]
+                    if np.count_nonzero(mask) < 4:
+                        continue
+                    apos = centers[r]
+                    neigh = Pos[mask]
+                    neighRI = wl.reimage(neigh, apos, BoxA3)
+                    dv = neighRI - apos
+                    d2 = np.einsum("ij,ij->i", dv, dv)
+                    nn4 = np.argsort(d2)[:4]
+                    nnpos = neighRI[nn4]
+                    angMat = wl.tetracosang(apos, nnpos, BoxA3)
+                    six_deg = angMat[np.triu_indices(4, k=1)].astype(float)
+                    if _angles_flag_from_six(six_deg, angle_low, angle_high, rule=angle_rule, k=angle_k):
+                        pass_global.add(int(gi_arr[s + r]))
+            # drop refs for GC
+            # (no-op in CPython small scope)
+
+        else:
+            raise ValueError(f"Unknown geom_mode: {geom_mode}")
+
+        # ---- (3) PER-RESIDUE PROXIMITY & FLAG UPDATES ----
+        # We find, for each residue, which of the *global* candidate waters lie within cutoff of that residue's atoms.
+        # Use capped_distance residue-atoms ↔ water positions (all waters), but only keep those in gi_arr.
+        wpos = waters.positions
+        wgi = water_atoms.indices  # global IDs in same order as wpos rows
+
+        # For quick membership test of global candidates this frame:
+        cand_gi_set = set(int(x) for x in gi_arr)
+
+        for res in prot_residues:
+            rid = int(res.resindex)
+            # neighbors within cutoff Å of this residue (using *all* water O, then filter)
+            pairs = capped_distance(res.atoms.positions, wpos, max_cutoff=cutoff, box=box6, return_distances=False)
+            # unique local-water rows in wpos that are near this residue
+            wloc_unique = _pairs_to_wloc_indices(pairs)
+            if pairs.size == 0:
+                # append False to all already-seen waters for this residue
+                for gi in flags_by_res[rid].keys():
+                    flags_by_res[rid][gi].append(False)
+                continue
+
+
+            # map local -> global
+            gi_near = [int(wgi[j]) for j in wloc_unique if int(wgi[j]) in cand_gi_set]
+
+            # Passing geometry *and* near this residue:
+            res_pass = set(g for g in gi_near if g in pass_global)
+            res_current = set(gi_near)  # seen near this residue this frame
+
+            # backfill new keys for this residue
+            backfill_len = sampled - 1
+            for gi in res_current:
+                if gi not in flags_by_res[rid]:
+                    flags_by_res[rid][gi] = [False] * backfill_len
+
+            # union of keys already tracked for this residue this run
+            keys_to_update = set(flags_by_res[rid].keys()) | res_current
+            for gi in keys_to_update:
+                flags_by_res[rid][gi].append(gi in res_pass)
+
+    # Normalize per-res lengths
+    final_len = sampled
+    flags_by_res_np: Dict[int, Dict[int, np.ndarray]] = {}
+    for rid, rd in flags_by_res.items():
+        rd_np: Dict[int, np.ndarray] = {}
+        for gi, arr in rd.items():
+            if len(arr) < final_len:
+                arr.extend([False] * (final_len - len(arr)))
+            rd_np[int(gi)] = np.asarray(arr, dtype=bool)
+        flags_by_res_np[int(rid)] = rd_np
+
+    return flags_by_res_np, dt_ps, frame_indices, resindices
+
+
 def survival_from_starts(flags: dict[int, np.ndarray], tmax: int) -> np.ndarray:
     if not flags:
         return np.zeros(0, float)
@@ -678,172 +886,193 @@ def survival_from_lengths(lengths_frames: np.ndarray, tmax: int | None = None) -
     return C
 
 
-
-def survival_from_startsOLD(flags: dict[int, np.ndarray], tmax: int) -> np.ndarray:
-    """
-    Start-conditioned survival:
-      C[k] = (# of runs with length >= k+1) / (# of runs), for k = 0..tmax-1
-    All flag arrays must have identical length.
-    """
-    if not flags:
-        return np.zeros(0, float)
-
-    Ls = {len(a) for a in flags.values()}
-    if len(Ls) != 1:
-        raise ValueError("Flag arrays must all have same length")
-    L = Ls.pop()
-    tmax = min(tmax, L)
-
-    C = np.zeros(tmax, dtype=float)
-    n_runs = 0
-
-    for arr in flags.values():
-        x = arr.astype(np.uint8)
-        i = 0
-        while i < L:
-            if x[i]:
-                # start of a run (either i==0 or x[i-1]==0 implicitly by how we advance)
-                run_len = 1
-                i += 1
-                while i < L and x[i]:
-                    run_len += 1
-                    i += 1
-                m = min(run_len, tmax)
-                C[:m] += 1.0
-                n_runs += 1
-            else:
-                i += 1
-
-    if n_runs > 0:
-        C /= float(n_runs)
-    return C
-
-
 def main():
     args = parse_args()
     setup_logging(args.verbose)
     logging.info("Loading trajectory...")
     u = mda.Universe(args.top, args.traj)
 
-    flags, dt_ps, frame_idx = classify_frame_flags(
-        u,
-        sel_protein=args.sel_protein,
-        sel_water=args.sel_water,
-        cutoff=args.cutoff,
-        rcut=args.rcut,
-        q_thresh=args.q_thresh,
-        stride=args.stride,
-        geom_mode=args.geom_mode,
-        q_mode=args.q_mode,
-        q_low_A=args.q_low_A,
-        q_high_A=args.q_high_A,
-        angle_low=args.angle_low,
-        angle_high=args.angle_high,
-        angle_rule=args.angle_rule,
-        angle_k=args.angle_k,
-        region=args.region,
-        ang_batch=args.ang_batch
-    )
+    if args.by_residue:
+        flags_by_res, dt_ps, frame_idx, resindices = classify_frame_flags_per_res(
+            u,
+            sel_protein=args.sel_protein,
+            sel_water=args.sel_water,
+            cutoff=args.cutoff,
+            rcut=args.rcut,
+            q_thresh=args.q_thresh,
+            stride=args.stride,
+            geom_mode=args.geom_mode,
+            q_mode=args.q_mode,
+            q_low_A=args.q_low_A,
+            q_high_A=args.q_high_A,
+            angle_low=args.angle_low,
+            angle_high=args.angle_high,
+            angle_rule=args.angle_rule,
+            angle_k=args.angle_k,
+            region=args.region,
+            ang_batch=args.ang_batch,
+            res_filter=args.res_filter
+        )
 
-    logging.info(f"Computing lifetimes (intermittent_ps={args.intermittent_ps:.3f})...")
+        # Summaries per residue
+        rows = []
+        for rid in resindices:
+            res = u.select_atoms(args.sel_protein).residues[rid]
+            reslabel = f"{res.segid}:{res.resname}{res.resid}"
+            inner = flags_by_res[rid]
 
-#    all_lifetimes = []
-    per_res_counts = []
-#    for rid, arr in flags.items():
-#       lifetimes = lifetimes_from_flags(arr, dt_ps, intermittent_ps=args.intermittent_ps, max_bridged_gaps_per_run=args.max_bridged_gaps_per_run, max_cum_off_ps=args.max_cum_off_ps, min_on_island_ps=args.min_on_island_ps)
-#       all_lifetimes.extend(lifetimes)
-#       per_res_counts.append(len(lifetimes))
+            # choose continuous fast path if eligible
+            if args.intermittent_ps == 0.0 and args.max_cum_off_ps == 0.0 and args.min_on_island_ps == 0.0:
+                lifetimes_ps, C, tau_corr_ps = lifetimes_continuous_two_pass(inner, dt_ps, keep_array=True)
+            else:
+                tmp = []
+                for arr in inner.values():
+                    tmp.extend(
+                        lifetimes_from_flags(
+                            arr, dt_ps,
+                            intermittent_ps=args.intermittent_ps,
+                            max_bridged_gaps_per_run=args.max_bridged_gaps_per_run,
+                            max_cum_off_ps=args.max_cum_off_ps,
+                            min_on_island_ps=args.min_on_island_ps
+                        )
+                    )
+                lifetimes_ps = np.asarray(tmp, float)
+                # survival & tau for bridged case:
+                L_frames = np.rint(lifetimes_ps / dt_ps).astype(int) if lifetimes_ps.size else np.empty(0, int)
+                C = survival_from_lengths(L_frames, tmax=None)
+                tau_corr_ps = float(C.sum() * dt_ps) if C.size else 0.0
 
-    if args.intermittent_ps == 0.0 and args.max_cum_off_ps == 0.0 and args.min_on_island_ps == 0.0:
-        # FAST PATH: exact continuous RT, vectorized
-        #all_lifetimes = lifetimes_continuous_all(flags, dt_ps)
-        all_lifetimes, C, tau_corr_ps = lifetimes_continuous_two_pass(flags, dt_ps, keep_array=True)
-        mean_tau_cont = float(all_lifetimes.mean()) if all_lifetimes.size else 0.0
+            N = lifetimes_ps.size
+            mean_tau = float(np.nanmean(lifetimes_ps)) if N else 0.0
+            med_tau  = float(np.nanmedian(lifetimes_ps)) if N else 0.0
+            mean_stat, mean_lo, mean_hi, mean_se = bootstrap_ci(lifetimes_ps, np.nanmean, B=5000, seed=123)
+            med_stat,  med_lo,  med_hi,  med_se  = bootstrap_ci(lifetimes_ps, np.nanmedian, B=5000, seed=123)
+
+            rows.append((
+                rid, reslabel, N, mean_tau, med_tau,
+                mean_stat, mean_lo, mean_hi, mean_se,
+                med_stat, med_lo, med_hi, med_se, tau_corr_ps, len(inner)
+            ))
+
+            # Optional per-residue artifacts (comment out if too heavy)
+            np.save(f"{args.per_res_out}_rid{rid}_lifetimes.npy", lifetimes_ps)
+            np.save(f"{args.per_res_out}_rid{rid}_survival.npy", C)
+            np.savez_compressed(f"{args.per_res_out}_rid{rid}_flags.npz",
+                                **{f"wat_{gi}": arr for gi, arr in inner.items()})
+
+        # Write a single comparison CSV
+        with open(f"{args.per_res_out}_summary.csv", "w", newline="") as fh:
+            w = csv.writer(fh)
+            w.writerow(["resindex","label","N_runs",
+                        "mean_ps","median_ps",
+                        "mean_BS_ps","mean_lo","mean_hi","mean_se",
+                        "median_BS_ps","median_lo","median_hi","median_se",
+                        "tau_corr_ps","n_series"])
+            w.writerows(rows)
+
+        logging.info(f"Wrote per-residue: {args.per_res_out}_summary.csv "
+                    f"+ per-res flags/survival/lifetimes files")
+        return
+
     else:
-        # fall back to your bridged logic
-        lifetimes_list = []
-        for arr in flags.values():
-            lifetimes_list.extend(
-                lifetimes_from_flags(arr, dt_ps,
-                                    intermittent_ps=args.intermittent_ps,
-                                    max_bridged_gaps_per_run=args.max_bridged_gaps_per_run,
-                                    max_cum_off_ps=args.max_cum_off_ps,
-                                    min_on_island_ps=args.min_on_island_ps)
-            )
-        all_lifetimes = np.asarray(lifetimes_list, float)
-        mean_tau_cont = np.mean(all_lifetimes) if np.any(all_lifetimes) else 0.0
+        flags, dt_ps, frame_idx = classify_frame_flags(
+            u,
+            sel_protein=args.sel_protein,
+            sel_water=args.sel_water,
+            cutoff=args.cutoff,
+            rcut=args.rcut,
+            q_thresh=args.q_thresh,
+            stride=args.stride,
+            geom_mode=args.geom_mode,
+            q_mode=args.q_mode,
+            q_low_A=args.q_low_A,
+            q_high_A=args.q_high_A,
+            angle_low=args.angle_low,
+            angle_high=args.angle_high,
+            angle_rule=args.angle_rule,
+            angle_k=args.angle_k,
+            region=args.region,
+            ang_batch=args.ang_batch
+        )
 
-    median_tau = np.median(all_lifetimes) if np.any(all_lifetimes) else 0.0
-    n_intervals = len(all_lifetimes)
-    n_series = len(flags)
+        logging.info(f"Computing lifetimes (intermittent_ps={args.intermittent_ps:.3f})...")
 
-    runs = np.array(all_lifetimes, float)  # ps
-    mean_stat, mean_lo, mean_hi, mean_se = bootstrap_ci(runs, np.nanmean, B=5000, seed=123)
-    med_stat,  med_lo,  med_hi,  med_se  = bootstrap_ci(runs, np.nanmedian, B=5000, seed=123)
 
-    logging.info(f"Mean RT = {mean_stat:.2f} ps  (95% CI {mean_lo:.2f}–{mean_hi:.2f}; SE {mean_se:.2f})")
-    logging.info(f"Median RT = {med_stat:.2f} ps (95% CI {med_lo:.2f}–{med_hi:.2f}; SE {med_se:.2f})")
+        if args.intermittent_ps == 0.0 and args.max_cum_off_ps == 0.0 and args.min_on_island_ps == 0.0:
+            # FAST PATH: exact continuous RT, vectorized
+            #all_lifetimes = lifetimes_continuous_all(flags, dt_ps)
+            all_lifetimes, C, tau_corr_ps = lifetimes_continuous_two_pass(flags, dt_ps, keep_array=True)
+            mean_tau_cont = float(all_lifetimes.mean()) if all_lifetimes.size else 0.0
+        else:
+            # fall back to your bridged logic
+            lifetimes_list = []
+            for arr in flags.values():
+                lifetimes_list.extend(
+                    lifetimes_from_flags(arr, dt_ps,
+                                        intermittent_ps=args.intermittent_ps,
+                                        max_bridged_gaps_per_run=args.max_bridged_gaps_per_run,
+                                        max_cum_off_ps=args.max_cum_off_ps,
+                                        min_on_island_ps=args.min_on_island_ps)
+                )
+            all_lifetimes = np.asarray(lifetimes_list, float)
+            mean_tau_cont = np.mean(all_lifetimes) if np.any(all_lifetimes) else 0.0
 
-    # CI Sanity Check
-    N = runs.size
-    s = float(np.std(runs, ddof=1))
-    se = s / (N**0.5) if N else float("nan")
-    ci_half = 1.96*se
-    logging.info(f"N_runs={N}, stdev={s:.2f} ps, SE={se:.3f} ps, approx 95% half-width={ci_half:.3f} ps")
+        median_tau = np.median(all_lifetimes) if np.any(all_lifetimes) else 0.0
+        n_intervals = len(all_lifetimes)
+        n_series = len(flags)
 
-    logging.info("Computing survival function and correlation integral...")
- 
-    #C = survival_function(flags, args.tmax_lag)
-    #C = survival_from_starts(flags, tmax=args.tmax_lag) #or len(next(iter(flags.values()))))
-    #tau_corr_ps = float(np.sum(C) * dt_ps)   # integrates to mean run length
-    
-    # after computing all_lifetimes in ps
-    #L_frames = np.rint(all_lifetimes / dt_ps).astype(int)
-    #C = survival_from_lengths(L_frames, tmax=None)
-    #tau_corr_ps = float(C.sum() * dt_ps)  # equals mean(all_lifetimes)
-    
-    # #plt.plot(C)
-    # #plt.xlabel("time (ps)")
-    # #plt.ylabel("C(t), Tetrahedral Water in Solvation Shell")
-    # #plt.show()
-    # #input("Press Enter")
+        runs = np.array(all_lifetimes, float)  # ps
+        mean_stat, mean_lo, mean_hi, mean_se = bootstrap_ci(runs, np.nanmean, B=5000, seed=123)
+        med_stat,  med_lo,  med_hi,  med_se  = bootstrap_ci(runs, np.nanmedian, B=5000, seed=123)
 
-    # Save outputs
-    np.save(f"{args.out_prefix}_lifetimes.npy", np.array(all_lifetimes, dtype=float))
-    np.save(f"{args.out_prefix}_survival.npy", C)
-    np.savez_compressed(f"{args.out_prefix}_flags.npz", **{f"rid_{rid}": arr for rid, arr in flags.items()})
+        logging.info(f"Mean RT = {mean_stat:.2f} ps  (95% CI {mean_lo:.2f}–{mean_hi:.2f}; SE {mean_se:.2f})")
+        logging.info(f"Median RT = {med_stat:.2f} ps (95% CI {med_lo:.2f}–{med_hi:.2f}; SE {med_se:.2f})")
 
-    with open(f"{args.out_prefix}_summary.txt", "w") as fh:
-        fh.write("# Residence time summary\n")
-        fh.write(f"topology           : {args.top}\n")
-        fh.write(f"trajectory         : {args.traj}\n")
-        fh.write(f"stride             : {args.stride}\n")
-        fh.write(f"frames_sampled     : {len(frame_idx)}\n")
-        fh.write(f"dt_ps              : {dt_ps:.6f}\n")
-        fh.write(f"cutoff_A           : {args.cutoff:.3f}\n")
-        fh.write(f"rcut_A             : {args.rcut:.3f}\n")
-        fh.write(f"q_thresh           : {args.q_thresh:.3f}\n")
-        fh.write(f"intermittent_ps    : {args.intermittent_ps:.3f}\n")
-        fh.write(f"max_cum_off_ps     : {args.max_cum_off_ps:.3f}\n")
-        fh.write(f"min_on_island_ps   : {args.min_on_island_ps:.3f}\n")
-        fh.write(f"n_resid_series     : {n_series}\n")
-        fh.write(f"n_intervals        : {n_intervals}\n")
-        fh.write(f"mean_tau_ps        : {mean_tau_cont:.6f}\n")
-        fh.write(f"mean_tau_BS_ps     : {mean_stat:.6f}\n")
-        fh.write(f"mean_tau_95CI_ps   : [{mean_lo:.6f}, {mean_hi:.6f}]\n")
-        fh.write(f"median_tau_ps      : {median_tau:.6f}\n")
-        fh.write(f"median_tau_BS_ps   : {med_stat:.6f}\n")
-        fh.write(f"median_tau_95CI_ps : [{med_lo:.6f}, {med_hi:.6f}]\n")
-        fh.write(f"tau_corr_ps        : {tau_corr_ps:.6f}\n")
-        fh.write(f"region             : {args.region}\n")
-        fh.write(f"ang-batch          : {args.ang_batch}\n")
+        # CI Sanity Check
+        N = runs.size
+        s = float(np.std(runs, ddof=1))
+        se = s / (N**0.5) if N else float("nan")
+        ci_half = 1.96*se
+        logging.info(f"N_runs={N}, stdev={s:.2f} ps, SE={se:.3f} ps, approx 95% half-width={ci_half:.3f} ps")
 
-    logging.info("Done.")
-    logging.info(f"Mean continuous lifetime (ps): {mean_tau_cont:.3f}")
-    logging.info(f"Median continuous lifetime (ps): {median_tau:.3f}")
-    logging.info(f"Correlation-integral lifetime (ps): {tau_corr_ps:.3f}")
-    logging.info(f"Wrote: {args.out_prefix}_lifetimes.npy, {args.out_prefix}_survival.npy, "
-                 f"{args.out_prefix}_flags.npz, {args.out_prefix}_summary.txt")
+        logging.info("Computing survival function and correlation integral...")
+
+        # Save outputs
+        np.save(f"{args.out_prefix}_lifetimes.npy", np.array(all_lifetimes, dtype=float))
+        np.save(f"{args.out_prefix}_survival.npy", C)
+        np.savez_compressed(f"{args.out_prefix}_flags.npz", **{f"rid_{rid}": arr for rid, arr in flags.items()})
+
+        with open(f"{args.out_prefix}_summary.txt", "w") as fh:
+            fh.write("# Residence time summary\n")
+            fh.write(f"topology           : {args.top}\n")
+            fh.write(f"trajectory         : {args.traj}\n")
+            fh.write(f"stride             : {args.stride}\n")
+            fh.write(f"frames_sampled     : {len(frame_idx)}\n")
+            fh.write(f"dt_ps              : {dt_ps:.6f}\n")
+            fh.write(f"cutoff_A           : {args.cutoff:.3f}\n")
+            fh.write(f"rcut_A             : {args.rcut:.3f}\n")
+            fh.write(f"q_thresh           : {args.q_thresh:.3f}\n")
+            fh.write(f"intermittent_ps    : {args.intermittent_ps:.3f}\n")
+            fh.write(f"max_cum_off_ps     : {args.max_cum_off_ps:.3f}\n")
+            fh.write(f"min_on_island_ps   : {args.min_on_island_ps:.3f}\n")
+            fh.write(f"n_resid_series     : {n_series}\n")
+            fh.write(f"n_intervals        : {n_intervals}\n")
+            fh.write(f"mean_tau_ps        : {mean_tau_cont:.6f}\n")
+            fh.write(f"mean_tau_BS_ps     : {mean_stat:.6f}\n")
+            fh.write(f"mean_tau_95CI_ps   : [{mean_lo:.6f}, {mean_hi:.6f}]\n")
+            fh.write(f"median_tau_ps      : {median_tau:.6f}\n")
+            fh.write(f"median_tau_BS_ps   : {med_stat:.6f}\n")
+            fh.write(f"median_tau_95CI_ps : [{med_lo:.6f}, {med_hi:.6f}]\n")
+            fh.write(f"tau_corr_ps        : {tau_corr_ps:.6f}\n")
+            fh.write(f"region             : {args.region}\n")
+            fh.write(f"ang-batch          : {args.ang_batch}\n")
+
+        logging.info("Done.")
+        logging.info(f"Mean continuous lifetime (ps): {mean_tau_cont:.3f}")
+        logging.info(f"Median continuous lifetime (ps): {median_tau:.3f}")
+        logging.info(f"Correlation-integral lifetime (ps): {tau_corr_ps:.3f}")
+        logging.info(f"Wrote: {args.out_prefix}_lifetimes.npy, {args.out_prefix}_survival.npy, "
+                    f"{args.out_prefix}_flags.npz, {args.out_prefix}_summary.txt")
 
 
 if __name__ == "__main__":

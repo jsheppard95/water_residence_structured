@@ -6,14 +6,14 @@ import os
 NBINS = 40
 ANGLE_MIN = 40
 ANGLE_MAX = 180
-BASE_DIR = "2V1A_Unfold_Solvate/sim-3kbar/full_trajec/sasar_chpts/2v1a-MD_200ns/"
+BASE_DIR = "2V1A_Unfold_Solvate/sim-3kbar/full_trajec/"
 TETRA_MIN_ANGLE = 100  # degrees
 TETRA_MAX_ANGLE = 120  # degrees
 ICOSA_MIN_ANGLE = 50
 ICOSA_MAX_ANGLE = 70
 RESID_START = 403
 RESID_STOP = 546
-CALC = "150-170deg"
+CALC = "Icosahedral"
 if CALC == "Tetrahedral":
     name = "tetra"
     calc_min_angle = TETRA_MIN_ANGLE
