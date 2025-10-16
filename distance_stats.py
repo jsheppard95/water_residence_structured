@@ -284,52 +284,73 @@ if tet_stats_rows:
     print(f"[INFO] Wrote summary: {OUT_SUMMARY_CSV}")
 
 # ----------------------- CHIMERAX SCRIPT -----------------------
-# Choose top-K tetrahedra by RMSD at each pressure (if present)
-def top_by_rmsd(rows, pressure: str, k: int):
-    sub = [r for r in rows if r["pressure"] == pressure]
-    sub.sort(key=lambda r: float(r["std_volume"]), reverse=True)
-    return sub[:k]
+# Emit a CXC that (1) draws all unique edges once, (2) colors residues per tetra,
+# and (3) hides the protein so only tetrahedra (distance pseudobonds) are visible.
 
-top1 = top_by_rmsd(tet_stats_rows, "1bar", TOP_K_TETS)
-top3 = top_by_rmsd(tet_stats_rows, "3kbar", TOP_K_TETS)
+MODEL = "#1"  # change if your structure isn’t model #1
 
-def cxc_for_tet(tet_str: str, color: str):
-    """
-    Build ChimeraX commands for one tetrahedron: select residues and draw 6 edges (CA-CA).
-    color: ChimeraX color name (e.g., yellow, skyblue, orange, lime, magenta, cyan)
-    """
-    rs = tet_str.split("-")
-    # Selection & color
-    cmds = [
-        f"select :{','.join(rs)}",
-        f"color {color} :{','.join(rs)}",
+def write_all_tetrahedra_cxc(residues, outfile: Path):
+    # 1) Header & distance style
+    lines = [
+        "# Draw all unique pairwise CA–CA distances once (avoid duplicates),",
+        "# then color residues per tetrahedron.",
+        "",
+        "# Consistent look for all distance pseudobonds",
+        f"distance style {MODEL} dashes 0 radius 0.25",
+        "",
+        "# ===================== DRAW ALL 15 UNIQUE EDGES =====================",
+        f"# (Between residues: {', '.join(map(str, residues))})",
+        ""
     ]
-    # Draw distances (edges)
-    r = list(map(int, rs))
-    for i, j in combinations(r, 2):
-        cmds.append(f"distance :{i}@CA :{j}@CA")
-    # De-select to avoid clutter
-    cmds.append("select clear")
-    return cmds
 
-colors1 = ["gold", "skyblue", "orange", "lime", "magenta", "cyan"]
-colors3 = ["deeppink", "cornflowerblue", "tomato", "springgreen", "violet", "turquoise"]
+    # 2) Draw each unique edge once
+    for a, b in combinations(residues, 2):
+        lines.append(f"distance {MODEL}:{a}@CA {MODEL}:{b}@CA")
 
-cxc_lines = ["# Highlight most mobile tetrahedra by volume RMSD",
-             "# NOTE: ensure your structure is open before running this script.",
-             ]
-if top1:
-    cxc_lines.append("\n# Top tetrahedra at 1 bar")
-    for i, row in enumerate(top1):
-        cxc_lines += cxc_for_tet(row["tetrahedron"], colors1[i % len(colors1)])
-if top3:
-    cxc_lines.append("\n# Top tetrahedra at 3 kbar")
-    for i, row in enumerate(top3):
-        cxc_lines += cxc_for_tet(row["tetrahedron"], colors3[i % len(colors3)])
+    lines += [
+        "",
+        "# Hide labels so the scene is clean",
+        "~label pseudobonds",
+        "",
+        "# ===================== COLOR RESIDUES PER TETRAHEDRON =====================",
+        "# We color residues per tetra for visual grouping; edges are already drawn above.",
+        ""
+    ]
 
-if top1 or top3:
-    OUT_CHIMERAX.write_text("\n".join(cxc_lines))
-    print(f"[INFO] Wrote ChimeraX script: {OUT_CHIMERAX}")
+    # 3) Color blocks for each tetra (no distances here → no duplicate warnings)
+    color_cycle = [
+        "gold","skyblue","orange","lime","magenta","cyan",
+        "deeppink","cornflowerblue","tomato","springgreen",
+        "violet","turquoise","goldenrod","plum","sandybrown"
+    ]
+    for idx, tet in enumerate(combinations(residues, 4)):
+        color = color_cycle[idx % len(color_cycle)]
+        tet_str = ",".join(map(str, tet))
+        lines += [
+            f"# --- Tetrahedron {tet} ---",
+            f"select {MODEL}:{tet_str}",
+            f"color  {MODEL}:{tet_str} {color}",
+            "select clear",
+            ""
+        ]
+
+    # 4) Show only tetrahedra (hide protein atoms/cartoon/ribbons; keep pbonds visible)
+    lines += [
+        "# ===================== SHOW ONLY THE TETRAHEDRA =====================",
+        f"hide {MODEL} atoms",
+        f"hide {MODEL} cartoons",
+        f"hide {MODEL} ribbons",
+        "show pbonds",
+        ""
+    ]
+
+    outfile.write_text("\n".join(lines))
+    print(f"[INFO] Wrote ChimeraX script: {outfile}")
+
+# Infer residues from pair_files (already defined above)
+residues = sorted({r for fname in pair_files for r in parse_pair_fname(fname)})
+write_all_tetrahedra_cxc(residues, OUT_CHIMERAX)
+
 
 # ----------------------- SHOW -----------------------
 plt.show()
