@@ -28,8 +28,12 @@ import csv
 base_dir_1bar = Path("1bar_dist_out")
 base_dir_3kbar = Path("3kbar_dist_out")  # optional overlay if files exist
 OUT_SUMMARY_CSV = Path("tetrahedra_volume_stats.csv")
-OUT_CHIMERAX = Path("highlight_top_tetrahedra.cxc")
-TOP_K_TETS = 5  # top tetrahedra by volume RMSD to highlight in ChimeraX
+TOP_K_TETS = 2  # top tetrahedra by volume RMSD to highlight in ChimeraX
+MODEL_1BAR = "#1"
+MODEL_3KBAR = "#2"
+OUT_CXC_1BAR = Path("highlight_topK_1bar.cxc")
+OUT_CXC_3KBAR = Path("highlight_topK_3kbar.cxc")
+
 
 # All pair files present for *at least* 1 bar (3 kbar optional)
 pair_files = [
@@ -287,59 +291,83 @@ if tet_stats_rows:
 # Emit a CXC that (1) draws all unique edges once, (2) colors residues per tetra,
 # and (3) hides the protein so only tetrahedra (distance pseudobonds) are visible.
 
-MODEL = "#1"  # change if your structure isn’t model #1
+def top_by_rmsd(rows, pressure: str, k: int):
+    sub = [r for r in rows if r["pressure"] == pressure]
+    sub.sort(key=lambda r: float(r["std_volume"]), reverse=True)
+    return sub[:k]
 
-def write_all_tetrahedra_cxc(residues, outfile: Path):
-    # 1) Header & distance style
-    lines = [
-        "# Draw all unique pairwise CA–CA distances once (avoid duplicates),",
-        "# then color residues per tetrahedron.",
-        "",
-        "# Consistent look for all distance pseudobonds",
-        f"distance style {MODEL} dashes 0 radius 0.25",
-        "",
-        "# ===================== DRAW ALL 15 UNIQUE EDGES =====================",
-        f"# (Between residues: {', '.join(map(str, residues))})",
-        ""
-    ]
 
-    # 2) Draw each unique edge once
-    for a, b in combinations(residues, 2):
-        lines.append(f"distance {MODEL}:{a}@CA {MODEL}:{b}@CA")
+def _parse_tet_str(tet_str: str):
+    # "406-413-476-514" -> (406, 413, 476, 514)
+    t = tuple(int(x) for x in tet_str.split("-"))
+    return tuple(sorted(t))
 
-    lines += [
-        "",
-        "# Hide labels so the scene is clean",
-        "~label pseudobonds",
-        "",
-        "# ===================== COLOR RESIDUES PER TETRAHEDRON =====================",
-        "# We color residues per tetra for visual grouping; edges are already drawn above.",
-        ""
-    ]
+def _unique_edges_for_tets(tets):
+    # tets: list of tuples like (406,413,476,514)
+    edges = set()
+    for tet in tets:
+        for a, b in combinations(tet, 2):
+            edges.add(tuple(sorted((a, b))))
+    return sorted(edges)
 
-    # 3) Color blocks for each tetra (no distances here → no duplicate warnings)
+
+def _write_topK_cxc_for_pressure(tet_rows, model: str, outfile: Path, label: str):
+    """
+    tet_rows: list of rows (each has key 'tetrahedron' like '406-413-476-514')
+    model: "#1" or "#2"
+    """
+    if not tet_rows:
+        print(f"[WARN] No tetrahedra rows for {label}; skipping {outfile.name}")
+        return
+
+    # Build tetra list & unique edges
+    tets = [_parse_tet_str(r["tetrahedron"]) for r in tet_rows]
+    edges = _unique_edges_for_tets(tets)
+    residues = sorted({x for tet in tets for x in tet})
+
     color_cycle = [
         "gold","skyblue","orange","lime","magenta","cyan",
         "deeppink","cornflowerblue","tomato","springgreen",
         "violet","turquoise","goldenrod","plum","sandybrown"
     ]
-    for idx, tet in enumerate(combinations(residues, 4)):
-        color = color_cycle[idx % len(color_cycle)]
+
+    lines = [
+        f"# Top-{len(tets)} tetrahedra by volume RMSD ({label}) on model {model}",
+        "# Draw unique edges once, then color per tetra.",
+        "",
+        f"distance style {model} dashes 0 radius 0.25",
+        "",
+        f"# ===================== DRAW UNIQUE EDGES for {label} =====================",
+        f"# Residues involved: {', '.join(map(str, residues))}",
+        ""
+    ]
+    for a, b in edges:
+        lines.append(f"distance {model}:{a}@CA {model}:{b}@CA")
+
+    lines += [
+        "",
+        "# Hide labels (keeps scene clean)",
+        "~label pseudobonds",
+        "",
+        f"# ===================== COLOR TOP TETRAHEDRA ({label}) =====================",
+        ""
+    ]
+    for i, tet in enumerate(tets):
+        color = color_cycle[i % len(color_cycle)]
         tet_str = ",".join(map(str, tet))
         lines += [
-            f"# --- Tetrahedron {tet} ---",
-            f"select {MODEL}:{tet_str}",
-            f"color  {MODEL}:{tet_str} {color}",
+            f"# --- Tetrahedron {tet} ({label}) ---",
+            f"select {model}:{tet_str}",
+            f"color  {model}:{tet_str} {color}",
             "select clear",
             ""
         ]
 
-    # 4) Show only tetrahedra (hide protein atoms/cartoon/ribbons; keep pbonds visible)
     lines += [
-        "# ===================== SHOW ONLY THE TETRAHEDRA =====================",
-        f"hide {MODEL} atoms",
-        f"hide {MODEL} cartoons",
-        f"hide {MODEL} ribbons",
+        f"# ===================== SHOW ONLY TETRAHEDRA ({label}) =====================",
+        f"#hide {model} atoms",
+        f"#hide {model} cartoons",
+        f"#hide {model} ribbons",
         "show pbonds",
         ""
     ]
@@ -347,10 +375,16 @@ def write_all_tetrahedra_cxc(residues, outfile: Path):
     outfile.write_text("\n".join(lines))
     print(f"[INFO] Wrote ChimeraX script: {outfile}")
 
-# Infer residues from pair_files (already defined above)
-residues = sorted({r for fname in pair_files for r in parse_pair_fname(fname)})
-write_all_tetrahedra_cxc(residues, OUT_CHIMERAX)
 
+# ---- Build per-pressure selections from your computed stats ----
+top1 = top_by_rmsd(tet_stats_rows, "1bar", TOP_K_TETS)
+top3 = top_by_rmsd(tet_stats_rows, "3kbar", TOP_K_TETS)
+
+# ---- Emit separate scripts ----
+if top1:
+    _write_topK_cxc_for_pressure(top1, MODEL_1BAR, OUT_CXC_1BAR, "1 bar")
+if top3:
+    _write_topK_cxc_for_pressure(top3, MODEL_3KBAR, OUT_CXC_3KBAR, "3 kbar")
 
 # ----------------------- SHOW -----------------------
 plt.show()

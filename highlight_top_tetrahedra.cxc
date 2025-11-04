@@ -1,0 +1,111 @@
+# Draw all unique pairwise CA–CA distances once (avoid duplicates),
+# then color residues per tetrahedron.
+
+# Consistent look for all distance pseudobonds
+distance style #1 dashes 0 radius 0.25
+
+# ===================== DRAW ALL 15 UNIQUE EDGES =====================
+# (Between residues: 406, 413, 476, 514, 527, 537)
+
+distance #1:406@CA #1:413@CA
+distance #1:406@CA #1:476@CA
+distance #1:406@CA #1:514@CA
+distance #1:406@CA #1:527@CA
+distance #1:406@CA #1:537@CA
+distance #1:413@CA #1:476@CA
+distance #1:413@CA #1:514@CA
+distance #1:413@CA #1:527@CA
+distance #1:413@CA #1:537@CA
+distance #1:476@CA #1:514@CA
+distance #1:476@CA #1:527@CA
+distance #1:476@CA #1:537@CA
+distance #1:514@CA #1:527@CA
+distance #1:514@CA #1:537@CA
+distance #1:527@CA #1:537@CA
+
+# Hide labels so the scene is clean
+~label pseudobonds
+
+# ===================== COLOR RESIDUES PER TETRAHEDRON =====================
+# We color residues per tetra for visual grouping; edges are already drawn above.
+
+# --- Tetrahedron (406, 413, 476, 514) ---
+select #1:406,413,476,514
+color  #1:406,413,476,514 gold
+select clear
+
+# --- Tetrahedron (406, 413, 476, 527) ---
+select #1:406,413,476,527
+color  #1:406,413,476,527 skyblue
+select clear
+
+# --- Tetrahedron (406, 413, 476, 537) ---
+select #1:406,413,476,537
+color  #1:406,413,476,537 orange
+select clear
+
+# --- Tetrahedron (406, 413, 514, 527) ---
+select #1:406,413,514,527
+color  #1:406,413,514,527 lime
+select clear
+
+# --- Tetrahedron (406, 413, 514, 537) ---
+select #1:406,413,514,537
+color  #1:406,413,514,537 magenta
+select clear
+
+# --- Tetrahedron (406, 413, 527, 537) ---
+select #1:406,413,527,537
+color  #1:406,413,527,537 cyan
+select clear
+
+# --- Tetrahedron (406, 476, 514, 527) ---
+select #1:406,476,514,527
+color  #1:406,476,514,527 deeppink
+select clear
+
+# --- Tetrahedron (406, 476, 514, 537) ---
+select #1:406,476,514,537
+color  #1:406,476,514,537 cornflowerblue
+select clear
+
+# --- Tetrahedron (406, 476, 527, 537) ---
+select #1:406,476,527,537
+color  #1:406,476,527,537 tomato
+select clear
+
+# --- Tetrahedron (406, 514, 527, 537) ---
+select #1:406,514,527,537
+color  #1:406,514,527,537 springgreen
+select clear
+
+# --- Tetrahedron (413, 476, 514, 527) ---
+select #1:413,476,514,527
+color  #1:413,476,514,527 violet
+select clear
+
+# --- Tetrahedron (413, 476, 514, 537) ---
+select #1:413,476,514,537
+color  #1:413,476,514,537 turquoise
+select clear
+
+# --- Tetrahedron (413, 476, 527, 537) ---
+select #1:413,476,527,537
+color  #1:413,476,527,537 goldenrod
+select clear
+
+# --- Tetrahedron (413, 514, 527, 537) ---
+select #1:413,514,527,537
+color  #1:413,514,527,537 plum
+select clear
+
+# --- Tetrahedron (476, 514, 527, 537) ---
+select #1:476,514,527,537
+color  #1:476,514,527,537 sandybrown
+select clear
+
+# ===================== SHOW ONLY THE TETRAHEDRA =====================
+hide #1 atoms
+hide #1 cartoons
+hide #1 ribbons
+show pbonds

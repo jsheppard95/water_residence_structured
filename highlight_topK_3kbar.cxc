@@ -1,0 +1,38 @@
+# Top-2 tetrahedra by volume RMSD (3 kbar) on model #2
+# Draw unique edges once, then color per tetra.
+
+distance style #2 dashes 0 radius 0.25
+
+# ===================== DRAW UNIQUE EDGES for 3 kbar =====================
+# Residues involved: 406, 413, 476, 527, 537
+
+distance #2:406@CA #2:413@CA
+distance #2:406@CA #2:476@CA
+distance #2:406@CA #2:527@CA
+distance #2:406@CA #2:537@CA
+distance #2:413@CA #2:476@CA
+distance #2:413@CA #2:537@CA
+distance #2:476@CA #2:527@CA
+distance #2:476@CA #2:537@CA
+distance #2:527@CA #2:537@CA
+
+# Hide labels (keeps scene clean)
+~label pseudobonds
+
+# ===================== COLOR TOP TETRAHEDRA (3 kbar) =====================
+
+# --- Tetrahedron (406, 476, 527, 537) (3 kbar) ---
+select #2:406,476,527,537
+color  #2:406,476,527,537 gold
+select clear
+
+# --- Tetrahedron (406, 413, 476, 537) (3 kbar) ---
+select #2:406,413,476,537
+color  #2:406,413,476,537 skyblue
+select clear
+
+# ===================== SHOW ONLY TETRAHEDRA (3 kbar) =====================
+#hide #2 atoms
+#hide #2 cartoons
+#hide #2 ribbons
+show pbonds
