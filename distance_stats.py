@@ -25,14 +25,15 @@ import re
 import csv
 
 # ----------------------- CONFIG -----------------------
-base_dir_1bar = Path("1bar_dist_out")
-base_dir_3kbar = Path("3kbar_dist_out")  # optional overlay if files exist
-OUT_SUMMARY_CSV = Path("tetrahedra_volume_stats.csv")
+base_dir_1bar = Path("/home/jsheppard/research/aslov2/1bar_dist_out")
+base_dir_3kbar = Path("/home/jsheppard/research/aslov2/3kbar_dist_out")  # optional overlay if files exist
+OUT_DIR = Path("/home/jsheppard/research/aslov2/distance_analysis")
+OUT_SUMMARY_CSV = f"{OUT_DIR}/distance_stats_summary.csv"
 TOP_K_TETS = 2  # top tetrahedra by volume RMSD to highlight in ChimeraX
 MODEL_1BAR = "#1"
 MODEL_3KBAR = "#2"
-OUT_CXC_1BAR = Path("highlight_topK_1bar.cxc")
-OUT_CXC_3KBAR = Path("highlight_topK_3kbar.cxc")
+OUT_CXC_1BAR = Path("/home/jsheppard/research/aslov2/distance_analysis/highlight_topK_1bar.cxc")
+OUT_CXC_3KBAR = Path("/home/jsheppard/research/aslov2/distance_analysis/highlight_topK_3kbar.cxc")
 
 
 # All pair files present for *at least* 1 bar (3 kbar optional)
@@ -162,50 +163,130 @@ def compute_tetra_volume_timeseries(base_dir: Path, tet: tuple[int,int,int,int])
             vol[t_idx] = tetra_volume(d12, d13, d14, d23, d24, d34)
     return ref_t_ps, vol
 
-# ----------------------- PLOTS: PAIRS -----------------------
-fig, axes = plt.subplots(3, 5, figsize=(16, 10), sharex=True, sharey=True)
-axes = axes.ravel()
+# ----------------------- PRELOAD DATA & GLOBAL RANGES -----------------------
+pairs_data = []  # list of dicts: {"fname":..., "t1":..., "d1":..., "t3":..., "d3":...}
+global_dmin, global_dmax = float("inf"), float("-inf")
 
-for ax, fname in zip(axes, pair_files):
-    # --- 1 bar ---
+for fname in pair_files:
+    entry = {"fname": fname, "t1": None, "d1": None, "t3": None, "d3": None}
+
+    # 1 bar
     t1, d1 = load_xvg(base_dir_1bar / fname)
-    line1, = ax.plot(t1/1000.0, d1, lw=1.2)
-    mu1, sd1, s1 = stats_str(d1)
-    ax.axhline(mu1, ls='--', lw=0.9, alpha=0.7, color=line1.get_color(), label="_nolegend_")
+    entry["t1"], entry["d1"] = t1, d1
+    global_dmin = min(global_dmin, float(np.min(d1)))
+    global_dmax = max(global_dmax, float(np.max(d1)))
 
-    handles = [line1]
-    labels  = [f"1 bar  ({s1} nm)"]
-
-    # --- 3 kbar (optional) ---
+    # 3 kbar (optional)
     p3 = base_dir_3kbar / fname
     if p3.exists():
         try:
             t3, d3 = load_xvg(p3)
-            line3, = ax.plot(t3/1000.0, d3, lw=1.0, alpha=0.95)
-            mu3, sd3, s3 = stats_str(d3)
-            ax.axhline(mu3, ls='--', lw=0.9, alpha=0.7, color=line3.get_color(), label="_nolegend_")
-            handles.append(line3)
-            labels.append(f"3 kbar ({s3} nm)")
+            entry["t3"], entry["d3"] = t3, d3
+            global_dmin = min(global_dmin, float(np.min(d3)))
+            global_dmax = max(global_dmax, float(np.max(d3)))
         except Exception:
             pass
+
+    pairs_data.append(entry)
+
+# Nice padding on histogram x-range
+pad = 0.02 * (global_dmax - global_dmin) if np.isfinite(global_dmin) and np.isfinite(global_dmax) else 0.0
+hist_xmin = max(0.0, global_dmin - pad)
+hist_xmax = global_dmax + pad
+bins = np.linspace(hist_xmin, hist_xmax, 40)
+
+# ----------------------- FIGURE A: DISTANCE vs TIME -----------------------
+nrows, ncols = 3, 5
+fig_ts, axes_ts = plt.subplots(nrows, ncols, figsize=(16, 10), sharex=True, sharey=True)
+axes_ts = axes_ts.ravel()
+
+for ax, entry in zip(axes_ts, pairs_data):
+    fname, t1, d1, t3, d3 = entry["fname"], entry["t1"], entry["d1"], entry["t3"], entry["d3"]
+
+    # 1 bar
+    line1, = ax.plot(t1 / 1000.0, d1, lw=1.2)
+    mu1, sd1, s1 = stats_str(d1)
+    ax.axhline(mu1, ls='--', lw=0.9, alpha=0.7, color=line1.get_color(), label="_nolegend_")
+    handles = [line1]
+    labels  = [f"1 bar ({s1} nm)"]
+
+    # 3 kbar
+    if d3 is not None:
+        line3, = ax.plot(t3 / 1000.0, d3, lw=1.0, alpha=0.95)
+        mu3, sd3, s3 = stats_str(d3)
+        ax.axhline(mu3, ls='--', lw=0.9, alpha=0.7, color=line3.get_color(), label="_nolegend_")
+        handles.append(line3)
+        labels.append(f"3 kbar ({s3} nm)")
 
     ax.legend(handles, labels, loc="upper right", fontsize=8, framealpha=0.5)
     title = fname.replace('_dist.xvg', '').replace('_', '–')
     ax.set_title(title, fontsize=12)
     ax.grid(True, alpha=0.3)
 
-# Axis labels
-for ax in axes[-5:]:
+# Axis labels for fig A
+for ax in axes_ts[-ncols:]:
     ax.set_xlabel("Time (ns)", fontsize=12)
-for ax in axes[::5]:
+for ax in axes_ts[::ncols]:
     ax.set_ylabel("Distance (nm)", fontsize=12)
 
-# Hide any unused axes (should be none here, we have 15)
-for ax in axes[len(pair_files):]:
+# Hide any unused axes
+for ax in axes_ts[len(pairs_data):]:
     ax.axis('off')
 
-fig.suptitle("Pairwise Distances with Mean (μ) and RMSD (σ)", y=0.98, fontsize=14)
+fig_ts.suptitle("Pairwise Distance vs Time with Mean (μ)", y=0.98, fontsize=14)
+fig_ts.savefig(f"{OUT_DIR}/1bar_3kbar_200-500ns_pairwise_dists.png", dpi=300)
 plt.tight_layout()
+
+
+# ----------------------- FIGURE B: PROBABILITY vs DISTANCE (HISTOGRAMS) -----------------------
+fig_h, axes_h = plt.subplots(nrows, ncols, figsize=(16, 10), sharex=True, sharey=False)
+axes_h = axes_h.ravel()
+
+for ax, entry in zip(axes_h, pairs_data):
+    fname, d1, d3 = entry["fname"], entry["d1"], entry["d3"]
+
+    # 1 bar histogram
+    # Use same color family as time-series by making a small dummy plot to fetch color
+    tmp_line, = ax.plot([], [])
+    c1 = tmp_line.get_color()
+    tmp_line.remove()
+
+    ax.hist(d1, bins=bins, density=True, alpha=0.65, label="1 bar",
+            color=c1, histtype="stepfilled")
+
+    # 3 kbar histogram
+    if d3 is not None:
+        tmp_line3, = ax.plot([], [])
+        c3 = tmp_line3.get_color()
+        tmp_line3.remove()
+
+        ax.hist(d3, bins=bins, density=True, alpha=0.55, label="3 kbar",
+                color=c3, histtype="stepfilled")
+
+    title = fname.replace('_dist.xvg', '').replace('_', '–')
+    ax.set_title(title, fontsize=12)
+    ax.grid(True, alpha=0.3)
+    ax.legend(fontsize=8, framealpha=0.5)
+
+# Axis labels for fig B
+for ax in axes_h[-ncols:]:
+    ax.set_xlabel("Distance (nm)", fontsize=12)
+for ax in axes_h[::ncols]:
+    ax.set_ylabel("Probability", fontsize=12)
+
+# Consistent x across all hist panels
+for ax in axes_h:
+    ax.set_xlim(hist_xmin, hist_xmax)
+
+# Hide any unused axes
+for ax in axes_h[len(pairs_data):]:
+    ax.axis('off')
+
+fig_h.suptitle("Normalized Distance Distributions (Probability vs Distance)", y=0.98, fontsize=14)
+plt.tight_layout()
+fig_h.savefig(f"{OUT_DIR}/1bar_3kbar_dist_histograms.png", dpi=300)
+
+
 
 # ----------------------- TETRAHEDRA: VOLUMES -----------------------
 # 1) infer residue set from pair_files
