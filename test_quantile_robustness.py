@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-rt_robustness_plots.py
+test_quantile_robustness.py
 
 Make Matplotlib-only robustness plots from:
 system,angle,dt_ps,q,cap_ps,N_runs,mean_ps,mean_95lo_ps,mean_95hi_ps,median_ps,iqr_lo_ps,iqr_hi_ps,flags_file,summary_file
