@@ -82,6 +82,9 @@ def get_non_tetra_heat_map(infile, outfile):
 #             f.write(f"alter resid {i+403} and not hydrogen, b={1 - frac}\n")
 
 # Example usage
-process_one_file("2V1A_Unfold_Solvate/sim-3kbar/full_trajec/residues/icosa_frac.txt", "water_data/icosa_fracs/3kbar_icosa_frac.txt")
+process_one_file("/home/jsheppard/research/aslov2/ff99sbildn_tip4pew/sim-3kbar_24.320ns/Analysis_200-500ns/residues/tetra_frac.txt", "/home/jsheppard/research/aslov2/ff99sbildn_tip4pew/results/3kbar_24.320ns_tetra_frac.txt")
+process_one_file("/home/jsheppard/research/aslov2/ff99sbildn_tip4pew/sim-3kbar_24.320ns/Analysis_200-500ns/residues/150_170_Deg_frac.txt", "/home/jsheppard/research/aslov2/ff99sbildn_tip4pew/results/3kbar_24.320ns_150_170_Deg_frac.txt")
+process_one_file("/home/jsheppard/research/aslov2/ff99sbildn_tip4pew/sim-3kbar_24.320ns/Analysis_200-500ns/residues/icosa_frac.txt", "/home/jsheppard/research/aslov2/ff99sbildn_tip4pew/results/3kbar_24.320ns_icosa_frac.txt")
+
 # process_two_files('tetra_frac_diff_clust1.txt', 'icosa_frac_diff_clust1.txt', 'diff_SM_clust1.txt')
 # get_non_tetra_heat_map("water_data/tetra_heat_maps/1bar_tetra_heat_map.pml", "water_data/nontetra_heat_maps/1bar_nontetra_heat_map.pml")

@@ -138,6 +138,7 @@ def build_union_table(files: List[Path]) -> Tuple[pd.DataFrame, List[pd.DataFram
 
 def main():
     a = parse_args()
+    print(a.out)
     files = [Path(c) for c in a.csv]
     labels = a.labels if a.labels else [p.stem for p in files]
     if len(labels) != len(files):
@@ -322,10 +323,10 @@ def main():
                 x1 = X[idx[-1]] + group_half_width
                 # place line within the global headroom
                 if start == 4:  # A'alpha
-                    y_line = 0.01*(global_ymax * (1.0 + a.annot_pad_frac * (1 + offset_k)))  # 0.1 for 1 bar, 0.01 for 3kbar
+                    y_line = 0.1*(global_ymax * (1.0 + a.annot_pad_frac * (1 + offset_k)))  # 0.1 for 1 bar, 0.01 for 3kbar
                     y_text_pos = y_line+100
                 else:  # Jalpha
-                     y_line = 0.25*(global_ymax * (1.0 + a.annot_pad_frac * (1 + offset_k)))  # 0.15 for 1bar, 0.25 for 3kbar
+                     y_line = 0.05*(global_ymax * (1.0 + a.annot_pad_frac * (1 + offset_k)))  # 0.15 for 1bar, 0.25 for 3kbar
                      y_text_pos = y_line + 50
                 ax.hlines(y_line, x0, x1, color="black", linewidth=a.annot_linewidth,
                           linestyles=(0, dash_tuple) if dash_tuple else "dashed")
@@ -344,7 +345,7 @@ def main():
 
     if a.out:
         plt.savefig(a.out, dpi=300, bbox_inches="tight")
-    #plt.show()
+    plt.show()
 
 
 if __name__ == "__main__":

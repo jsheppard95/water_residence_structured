@@ -8,17 +8,17 @@ NBINS = 40
 ANGLE_MIN = 40
 ANGLE_MAX = 180
 
-EXPERIMENT_DIR = "2V1A_Unfold_Solvate/sim-3kbar/full_trajec/sasar_chpts"
+EXPERIMENT_DIR = "/home/jsheppard/research/aslov2/ff99sbildn_tip4pew"
 base_list = [
-    "2v1a-MD_1bar",
-    "2v1a-MD_0.030ns",
-    "2v1a-MD_5ns",
-    "2v1a-MD_10ns",
-    "2v1a-MD_24.320ns",
-    "2v1a-MD_55.740ns",
-    "2v1a-MD_106.170ns",
-    "2v1a-MD_142.750ns",
-    "2v1a-MD_200ns"
+    "sim-1bar/Analysis_200-500ns",
+    "sim-3kbar_0.030ns/Analysis_200-500ns",
+    "sim-3kbar_5.000ns/Analysis_200-500ns",
+    "sim-3kbar_10.000ns/Analysis_200-500ns",
+    "sim-3kbar_24.320ns/Analysis_200-500ns",
+    "sim-3kbar_55.740ns/Analysis_200-500ns",
+    "sim-3kbar_106.170ns/Analysis_200-500ns",
+    "sim-3kbar_142.750ns/Analysis_200-500ns",
+    "sim-3kbar_200.000ns/Analysis_200-500ns"
 ]
 plot_titles = [
     "1 bar",
@@ -73,7 +73,7 @@ for idx, base in enumerate(base_list):
 #    ax.set_xlabel(r'3-Body Angle ($\theta$)')
 #    ax.set_ylabel(r'$P(\theta)$')
 #    ax.set_title(base, fontsize=10)
-    ax.text(55, 0.055, plot_titles[idx], fontsize=16)
+    ax.text(60, 0.025, plot_titles[idx], fontsize=16)
 
     for resid, offset in zip(resids_to_plot, resids_offset):
         infile = os.path.join(data_dir, f"res{offset}_angles.txt")
@@ -104,5 +104,5 @@ axes[7].set_xlabel(r'3-Body Angle ($\theta$)', fontsize=14)
 axes[8].set_xlabel(r'3-Body Angle ($\theta$)', fontsize=14)
 
 plt.tight_layout()
-plt.savefig("paper_plots/3body_distros_sasarchpts.png", dpi=300, bbox_inches="tight")
+plt.savefig("3body_distros_sasarchpts.png", dpi=300, bbox_inches="tight")
 plt.show()

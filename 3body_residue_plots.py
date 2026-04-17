@@ -6,14 +6,14 @@ import os
 NBINS = 40
 ANGLE_MIN = 40
 ANGLE_MAX = 180
-BASE_DIR = "2V1A_Unfold_Solvate/sim-3kbar/full_trajec/"
+BASE_DIR = "/home/jsheppard/research/aslov2/sim-3kbar_55.740ns/Analysis_200-500ns/"
 TETRA_MIN_ANGLE = 100  # degrees
 TETRA_MAX_ANGLE = 120  # degrees
 ICOSA_MIN_ANGLE = 50
 ICOSA_MAX_ANGLE = 70
 RESID_START = 403
 RESID_STOP = 546
-CALC = "Icosahedral"
+CALC = "150-170°"  # "Tetrahedral", "Icosahedral", or "Custom°"
 if CALC == "Tetrahedral":
     name = "tetra"
     calc_min_angle = TETRA_MIN_ANGLE
@@ -27,7 +27,7 @@ else:
     calc_min_angle = 150
     calc_max_angle = 170
 
-plot_title = "3 kbar"
+plot_title = "3 kbar 55.740 ns"
 
 def histo_line(data):
     bins = np.linspace(ANGLE_MIN, ANGLE_MAX, NBINS + 1)
@@ -43,7 +43,7 @@ def read_angles(filepath):
 
 
 def get_residue_filenames(base_dir, residue_range):
-    return [os.path.join(base_dir, f"res{resid}_angles.txt") for resid in residue_range]
+    return [os.path.join(base_dir, f"res{resid}_angles.txt") for resid in residue_range]  # resid+402 for 1 bar, resid for 3kbar
 
 
 # Define sequence and directories
@@ -61,6 +61,7 @@ ax.set_ylabel(r'$P(\theta)$', fontsize=15)
 
 # Read and plot residue distributions
 residue_files = get_residue_filenames(data_dir, range(1, len(seq)+1))
+print(residue_files)
 distros, distro_names, distro_plots = [], [], []
 
 for i, filepath in enumerate(residue_files, start=1):
@@ -74,6 +75,7 @@ for i, filepath in enumerate(residue_files, start=1):
 
 # Add legend
 ax.legend(distro_plots, distro_names, fontsize="xx-small", ncol=6)
+fig.savefig(f"{BASE_DIR}all_distros.png", dpi=300)
 
 # Calculate fraction of tetrahedral water
 distros = np.array(distros)
@@ -92,6 +94,8 @@ plt.ylabel(f'{CALC} Fraction', fontsize=15)
 #plt.ylim(0.04, 0.075)
 plt.xticks(fontsize=7, rotation=90)
 plt.title(f'{plot_title} - Fraction of {CALC} water around heavy atoms', fontsize=20)
+
+plt.savefig(f"{BASE_DIR}{name}_frac.png")
 
 # Write tetrahedrality to file
 with open(f"{BASE_DIR}residues/{name}_frac.txt", "w") as f:
@@ -125,7 +129,7 @@ high_val = max(frac_angle)
 #low_val = 0.11
 #high_val = 0.175
 
-pymol_object = "npt_200ns"
+pymol_object = "npt_ri_t200ns"
 
 with open(f"{BASE_DIR}residues/{name}_heat_map.pml", "w") as f:
     for i, resid in enumerate(np.arange(1, len(seq)+1)):
@@ -140,4 +144,4 @@ with open(f"{BASE_DIR}residues/{name}_heat_map.pml", "w") as f:
     f.write(f'spectrum b, my_low my_mid my_high, {pymol_object}, minimum={low_val}, maximum={high_val}\n')
     #f.write(f'spectrum b, my_low my_high, {pymol_object}, minimum={low_val}, maximum={high_val}\n')
 
-plt.show()
+#plt.show()

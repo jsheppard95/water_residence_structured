@@ -8,14 +8,14 @@ import sys
 
 # Constants
 RESID_ID_OFFSET = 0  # Adjust if needed
-BOX_DIMS = np.array([6.63458, 6.63458, 4.69135]) * 10  # Box dimensions in Å
+BOX_DIMS = np.array([7.49674, 7.49674, 5.30100]) * 10  # Box dimensions in Å
 LOW_CUT = 0
 HIGH_CUT = 3.5  # Å cutoff for three-body angle calculations
 WATER_SELECTION = 'resname SOL and element O'
-BASE_DIR = "2V1A_Unfold_Solvate/sim-3kbar/full_trajec/sasar_chpts/2v1a-MD_0.030ns/"  # Base directory for input/output files
+BASE_DIR = "/home/jsheppard/research/aslov2/sim-3kbar_55.740ns/Analysis_200-500ns/"  # Base directory for input/output files
 HBOND_DIST_CUTOFF = 3.0  # Å
 HBOND_ANGLE_CUTOFF = 150  # Degrees
-WRAP_CUTOFF = 3.8  # Å, 2nd minimia in protein-solvent RDF
+WRAP_CUTOFF = 4.0  # Å, 2nd minimia in protein-solvent RDF
 
 # Input handling
 if len(sys.argv) != 2:
@@ -24,7 +24,7 @@ if len(sys.argv) != 2:
 resnum = int(sys.argv[1])
 
 # Load MD trajectory
-u = mda.Universe(f"{BASE_DIR}npt_200ns.pdb", f"{BASE_DIR}npt_pbc_200-500ns.xtc")
+u = mda.Universe(f"{BASE_DIR}npt_ri_t200ns.pdb", f"{BASE_DIR}npt_ri.xtc")
 
 # Define residue selection
 my_residue = f'resid {resnum - RESID_ID_OFFSET} and not element H'

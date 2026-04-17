@@ -6,15 +6,15 @@ import csv
 # === USER CONFIG ===
 # Fill in your file paths (one top+traj per pressure)
 PRESSURES = {
-    # "1bar": {"top": "2V1A_FMN/full_trajec/start_200ns_renum.pdb", "traj": "2V1A_FMN/full_trajec/npt_pbc_490-500ns.xtc"},
-    # "3kbar": {"top": "2V1A_Unfold_Solvate/sim-3kbar/full_trajec/clust0.pdb", "traj": "2V1A_Unfold_Solvate/sim-3kbar/full_trajec/npt_pbc_490-500ns.xtc"},
+    "1bar": {"top": "/home/jsheppard/research/aslov2/ff99sbildn_tip4pew/sim-1bar/Analysis_200-500ns/npt_ri_t200ns_renum.pdb", "traj": "/home/jsheppard/research/aslov2/ff99sbildn_tip4pew/sim-1bar/Analysis_200-500ns/npt_ri_490-500ns.xtc"},
+    "3kbar": {"top": "/home/jsheppard/research/aslov2/ff99sbildn_tip4pew/sim-3kbar/Analysis_200-500ns/npt_ri_t200ns.pdb", "traj": "/home/jsheppard/research/aslov2/ff99sbildn_tip4pew/sim-3kbar/Analysis_200-500ns/npt_ri_490-500ns.xtc"},
     # "3kbar0.030ns":  {"top": "2V1A_Unfold_Solvate/sim-3kbar/full_trajec/sasar_chpts/2v1a-MD_0.030ns/npt_200ns.pdb",  "traj": "2V1A_Unfold_Solvate/sim-3kbar/full_trajec/sasar_chpts/2v1a-MD_0.030ns/npt_pbc_490-500.xtc"},
     # "3kbar5ns": {"top": "2V1A_Unfold_Solvate/sim-3kbar/full_trajec/sasar_chpts/2v1a-MD_5ns/npt_200ns.pdb", "traj": "2V1A_Unfold_Solvate/sim-3kbar/full_trajec/sasar_chpts/2v1a-MD_5ns/npt_pbc_490-500.xtc"},
     # "3kbar10ns": {"top": "2V1A_Unfold_Solvate/sim-3kbar/full_trajec/sasar_chpts/2v1a-MD_10ns/npt_200ns.pdb", "traj": "2V1A_Unfold_Solvate/sim-3kbar/full_trajec/sasar_chpts/2v1a-MD_10ns/npt_pbc_490-500.xtc"},
     # "3kbar24.320ns": {"top": "2V1A_Unfold_Solvate/sim-3kbar/full_trajec/sasar_chpts/2v1a-MD_24.320ns/npt_200ns.pdb", "traj": "2V1A_Unfold_Solvate/sim-3kbar/full_trajec/sasar_chpts/2v1a-MD_24.320ns/npt_pbc_490-500.xtc"},
     # "3kbar55.740ns": {"top": "2V1A_Unfold_Solvate/sim-3kbar/full_trajec/sasar_chpts/2v1a-MD_55.740ns/npt_200ns.pdb", "traj": "2V1A_Unfold_Solvate/sim-3kbar/full_trajec/sasar_chpts/2v1a-MD_55.740ns/npt_pbc_490-500.xtc"},
     # "3kbar106.170ns": {"top": "2V1A_Unfold_Solvate/sim-3kbar/full_trajec/sasar_chpts/2v1a-MD_106.170ns/npt_200ns.pdb", "traj": "2V1A_Unfold_Solvate/sim-3kbar/full_trajec/sasar_chpts/2v1a-MD_106.170ns/npt_pbc_490-500.xtc"},
-    "3kbar142.750ns": {"top": "2V1A_Unfold_Solvate/sim-3kbar/full_trajec/sasar_chpts/2v1a-MD_142.750ns/npt_200ns.pdb", "traj": "2V1A_Unfold_Solvate/sim-3kbar/full_trajec/sasar_chpts/2v1a-MD_142.750ns/npt_pbc_490-500.xtc"},
+    # "3kbar142.750ns": {"top": "2V1A_Unfold_Solvate/sim-3kbar/full_trajec/sasar_chpts/2v1a-MD_142.750ns/npt_200ns.pdb", "traj": "2V1A_Unfold_Solvate/sim-3kbar/full_trajec/sasar_chpts/2v1a-MD_142.750ns/npt_pbc_490-500.xtc"},
     # "3kbar200ns": {"top": "2V1A_Unfold_Solvate/sim-3kbar/full_trajec/sasar_chpts/2v1a-MD_200ns/npt_200ns.pdb", "traj": "2V1A_Unfold_Solvate/sim-3kbar/full_trajec/sasar_chpts/2v1a-MD_200ns/npt_pbc_490-500.xtc"}
 }
 
@@ -41,7 +41,7 @@ REGION = "shell"
 ANG_BATCH = 2000
 
 SCRIPT = "water_residence_structured.py"  # path to your analysis script
-OUTDIR = "results_angles_per_res/last_10ns"                 # where to put per-run outputs
+OUTDIR = "/home/jsheppard/research/aslov2/ff99sbildn_tip4pew/results/res_times"                 # where to put per-run outputs
 JOBS   = 1                                # parallel jobs; set to 1 if you prefer serial
 
 # ====================

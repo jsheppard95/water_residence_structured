@@ -13,19 +13,20 @@ three2one = {
 }
 
 structure_dirs = [
-    "2V1A_Unfold_Solvate/sim-3kbar/full_trajec/sasar_chpts/2v1a-MD_1bar",
-    "2V1A_Unfold_Solvate/sim-3kbar/full_trajec/sasar_chpts/2v1a-MD_5ns",
-    "2V1A_Unfold_Solvate/sim-3kbar/full_trajec/sasar_chpts/2v1a-MD_10ns",
-    "2V1A_Unfold_Solvate/sim-3kbar/full_trajec/sasar_chpts/2v1a-MD_24.320ns",
-    "2V1A_Unfold_Solvate/sim-3kbar/full_trajec/sasar_chpts/2v1a-MD_55.740ns",
-    "2V1A_Unfold_Solvate/sim-3kbar/full_trajec/sasar_chpts/2v1a-MD_106.170ns",
-    "2V1A_Unfold_Solvate/sim-3kbar/full_trajec/sasar_chpts/2v1a-MD_142.750ns",
-    "2V1A_Unfold_Solvate/sim-3kbar/full_trajec/sasar_chpts/2v1a-MD_200ns"
+    "/home/jsheppard/research/aslov2/ff99sbildn_tip4pew/sim-1bar",
+    "/home/jsheppard/research/aslov2/ff99sbildn_tip4pew/sim-3kbar_0.030ns",
+    # "/home/jsheppard/research/aslov2/ff99sbildn_tip4pew/sim-3kbar_5.000ns",
+    # "/home/jsheppard/research/aslov2/ff99sbildn_tip4pew/sim-3kbar_10.000ns",
+    # "/home/jsheppard/research/aslov2/ff99sbildn_tip4pew/sim-3kbar_24.320ns",
+    # "/home/jsheppard/research/aslov2/ff99sbildn_tip4pew/sim-3kbar_55.740ns",
+    # "/home/jsheppard/research/aslov2/ff99sbildn_tip4pew/sim-3kbar_106.170ns",
+    # "/home/jsheppard/research/aslov2/ff99sbildn_tip4pew/sim-3kbar_142.750ns",
+    # "/home/jsheppard/research/aslov2/ff99sbildn_tip4pew/sim-3kbar_200.000ns"
 ]
 
 u0 = mda.Universe(
-    structure_dirs[0] + "/npt_prot_200ns.pdb",
-    structure_dirs[0] + "/npt_pbc_prot_200-500ns.xtc"
+    structure_dirs[0] + "/Analysis_200-500ns" + "/npt_ri_protein_t200ns.pdb",
+    structure_dirs[0] + "/Analysis_200-500ns" + "/npt_ri_protein.xtc"
 )
 ca0 = u0.select_atoms("protein and name CA")
 resid     = [r.resid for r in ca0.residues]
@@ -43,8 +44,8 @@ def process(dir_path, traj_fn, suffix):
         resids        : list of residue IDs
         one_codes     : list of one-letter codes
     """
-    pdb = os.path.join(dir_path, "npt_prot_200ns.pdb")
-    xtc = os.path.join(dir_path, traj_fn)
+    pdb = os.path.join(dir_path, "Analysis_200-500ns", "npt_ri_protein_t200ns.pdb")
+    xtc = os.path.join(dir_path, "Analysis_200-500ns", traj_fn)
 
     u = mda.Universe(pdb, xtc)
     prot = u.select_atoms("protein")
@@ -69,6 +70,7 @@ def process(dir_path, traj_fn, suffix):
     # build list of residue IDs + one-letter codes
     resids   = [res.resid for res in ca.residues]
     one_codes = [three2one.get(res.resname, 'X') for res in ca.residues]
+    one_codes_id = [one_codes[i] + str(i+403) for i in range(len(one_codes))]
 
     # loop over frames
     for ts in u.trajectory:
@@ -88,14 +90,14 @@ def process(dir_path, traj_fn, suffix):
     avg_disp_res4 = disp_res4.mean(axis=0)
 
     # write out averages from COM
-    out_com = os.path.join(dir_path, f"avg_distances_COM_{suffix}.txt")
+    out_com = os.path.join(dir_path, "Analysis_200-500ns", f"avg_distances_COM_{suffix}.txt")
     with open(out_com, "w") as f:
-        for code, dist in zip(one_codes, avg_disp_com):
+        for code, dist in zip(one_codes_id, avg_disp_com):
             f.write(f"{code} {dist:8.3f}\n")
     # write out averages from residue 4
-    out_r4 = os.path.join(dir_path, f"avg_distances_res4_{suffix}.txt")
+    out_r4 = os.path.join(dir_path, "Analysis_200-500ns", f"avg_distances_res4_{suffix}.txt")
     with open(out_r4, "w") as f:
-        for code, dist in zip(one_codes, avg_disp_res4):
+        for code, dist in zip(one_codes_id, avg_disp_res4):
             f.write(f"{code} {dist:8.3f}\n")
 
     return avg_disp_com, avg_disp_res4, resids
@@ -103,17 +105,17 @@ def process(dir_path, traj_fn, suffix):
 # 1) Process “orig” (only translation removed)
 orig_results = {}
 for d in structure_dirs:
-    avg, _, resid = process(d, "npt_pbc_prot_200-500ns.xtc", suffix="orig")
+    avg, _, resid = process(d, "npt_ri_protein.xtc", suffix="orig")
     orig_results[d] = avg
 
 # 2) (Optional) Fit rotation with GROMACS first, then process “fitted”
-#    --- you can run this loop on the command line or within Python:
-# for d in structure_dirs:
-#     os.system(
-#         f"echo 3 0 | gmx_mpi trjconv -s {d}/npt_prot_200ns.pdb "
-#         f"-f {d}/npt_pbc_prot_200-500ns.xtc "
-#         f"-o {d}/traj_fit.xtc -fit rot+trans"
-#     )
+#   --- you can run this loop on the command line or within Python:
+for d in structure_dirs:
+    os.system(
+        f"echo 3 0 | gmx_mpi trjconv -s {d}/Analysis_200-500ns/npt_ri_protein_t200ns.pdb "
+        f"-f {d}/Analysis_200-500ns/npt_ri_protein.xtc "
+        f"-o {d}/Analysis_200-500ns/traj_fit.xtc -fit rot+trans"
+    )
 
 fit_results = {}
 for d in structure_dirs:
@@ -135,8 +137,8 @@ for d in structure_dirs[1:]:
     diff_fit  = fit_results[d]  - base_fit
 
     # write them out
-    out_orig = os.path.join(d, "diff_from_1bar_orig.txt")
-    out_fit  = os.path.join(d, "diff_from_1bar_fitted.txt")
+    out_orig = os.path.join(d, "Analysis_200-500ns/diff_from_1bar_orig.txt")
+    out_fit  = os.path.join(d, "Analysis_200-500ns/diff_from_1bar_fitted.txt")
 
     with open(out_orig, "w") as f:
         for c, v in zip(one_codes, diff_orig):
